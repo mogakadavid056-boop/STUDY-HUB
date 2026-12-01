@@ -5,36 +5,68 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import com.example.data.GeminiClient
+import com.example.data.MediaDatabase
+import com.example.data.OpenRouterClient
 import com.example.data.StudyDatabase
 import com.example.data.StudyRepository
-import com.example.ui.StudyHubApp
+import com.example.data.academic.AcademicRepository
+import com.example.data.ai.AiRouter
+import com.example.data.config.AcademicConfigStore
 import com.example.ui.StudyViewModel
 import com.example.ui.StudyViewModelFactory
-import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.TheophiluxStudyApp
+import com.example.ui.viewmodel.AcademicViewModel
+import com.example.ui.viewmodel.AcademicViewModelFactory
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        
-        // Initialize local Room databases
+
         val database = StudyDatabase.getDatabase(applicationContext)
-        val mediaDatabase = com.example.data.MediaDatabase.getDatabase(applicationContext)
-        val repository = StudyRepository(database.studyDao(), mediaDatabase.mediaDao())
-        
-        // Create the ViewModel using our Factory
-        val viewModelFactory = StudyViewModelFactory(repository)
-        val viewModel = ViewModelProvider(this, viewModelFactory)[StudyViewModel::class.java]
-        
-        // Load custom Gemini API key fallback if stored
-        viewModel.loadCustomApiKey(applicationContext)
-        viewModel.loadSupabaseConfig(applicationContext)
+        val mediaDatabase = MediaDatabase.getDatabase(applicationContext)
+        val legacyRepository = StudyRepository(database.studyDao(), mediaDatabase.mediaDao())
+        val academicConfigStore = AcademicConfigStore(applicationContext)
+        val academicRepository = AcademicRepository(
+            hierarchyDao = database.academicHierarchyDao(),
+            learningDao = database.academicLearningDao(),
+            studyDao = database.studyDao(),
+            mediaDao = mediaDatabase.mediaDao(),
+            configStore = academicConfigStore
+        )
+
+        lifecycleScope.launch {
+            academicRepository.ensureInitialAcademicStructure()
+            val config = academicConfigStore.configFlow.first()
+            AiRouter.preferredProvider = config.aiProvider
+            GeminiClient.activeModelId = config.activeGeminiModel
+            OpenRouterClient.activeModelId = config.activeOpenRouterModel
+        }
+
+        val legacyViewModel = ViewModelProvider(
+            this,
+            StudyViewModelFactory(legacyRepository)
+        )[StudyViewModel::class.java]
+
+        val academicViewModel = ViewModelProvider(
+            this,
+            AcademicViewModelFactory(academicRepository, legacyRepository, academicConfigStore)
+        )[AcademicViewModel::class.java]
+
+        legacyViewModel.loadCustomApiKey(applicationContext)
+        legacyViewModel.loadCustomOpenRouterKey(applicationContext)
+        legacyViewModel.loadSupabaseConfig(applicationContext)
 
         enableEdgeToEdge()
-        
+
         setContent {
-            MyApplicationTheme {
-                StudyHubApp(viewModel = viewModel)
-            }
+            TheophiluxStudyApp(
+                academicViewModel = academicViewModel,
+                legacyViewModel = legacyViewModel
+            )
         }
     }
 }

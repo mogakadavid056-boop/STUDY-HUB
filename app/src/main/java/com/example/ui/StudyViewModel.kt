@@ -493,12 +493,13 @@ class StudyViewModel(private val repository: StudyRepository) : ViewModel() {
                 _currentOcrText.value = text
             }
 
-            if (text.isNotBlank() && !text.startsWith("[Error") && !text.startsWith("[API")) {
+            if (text.isNotBlank() && !text.startsWith("[")) {
                 val explanation = GeminiClient.explainPage(text)
                 cachedExplanations[page.id] = explanation
                 _currentExplanation.value = explanation
             } else {
-                _currentExplanation.value = "Unable to generate explanation. Check your API key."
+                _currentExplanation.value = text?.takeIf { it.startsWith("[") }
+                    ?: "Unable to generate explanation. Check your OpenRouter/Gemini API key."
             }
             _isExplanationLoading.value = false
         }
@@ -519,19 +520,20 @@ class StudyViewModel(private val repository: StudyRepository) : ViewModel() {
 
         viewModelScope.launch {
             var text = page.ocrText
-            if (text.isNullOrBlank() || text.startsWith("[API") || text.startsWith("[OCR failed")) {
+            if (text.isNullOrBlank() || text.startsWith("[API") || text.startsWith("[OCR failed") || text.startsWith("[OpenRouter")) {
                 text = GeminiClient.performOcr(page.imageUri)
                 val updatedPage = page.copy(ocrText = text)
                 repository.updatePage(updatedPage)
                 _currentOcrText.value = text
             }
 
-            if (text.isNotBlank() && !text.startsWith("[Error") && !text.startsWith("[API")) {
+            if (text.isNotBlank() && !text.startsWith("[")) {
                 val diag = GeminiClient.generateDiagram(text)
                 cachedDiagrams[page.id] = diag
                 _currentDiagram.value = diag
             } else {
-                _currentDiagram.value = "Unable to generate diagram. Check your API key."
+                _currentDiagram.value = text?.takeIf { it.startsWith("[") }
+                    ?: "Unable to generate diagram. Check your OpenRouter/Gemini API key."
             }
             _isDiagramLoading.value = false
         }
@@ -589,52 +591,13 @@ class StudyViewModel(private val repository: StudyRepository) : ViewModel() {
                     cachedQuizzes[page.id] = entityQuestions
                     _quizQuestions.value = entityQuestions
                 } else {
-                    generateLocalFallbackQuestions(page)
+                    _quizQuestions.value = emptyList()
                 }
             } else {
-                generateLocalFallbackQuestions(page)
+                _quizQuestions.value = emptyList()
             }
             _isQuizLoading.value = false
         }
-    }
-
-    private suspend fun generateLocalFallbackQuestions(page: Page) {
-        val title = page.title ?: "this topic"
-        val fallback = listOf(
-            SavedQuestion(
-                bookId = page.bookId,
-                pageId = page.id,
-                questionText = "Which of the following best describes the core concept discussed in '$title'?",
-                optionA = "A general method of structuring dynamic and scalable layouts",
-                optionB = "A static representation of hardcoded mock states",
-                optionC = "An outdated practice not recommended in Material 3",
-                optionD = "A network layer exclusively designed for high-end database servers",
-                correctOption = "A"
-            ),
-            SavedQuestion(
-                bookId = page.bookId,
-                pageId = page.id,
-                questionText = "When reviewing student material in the Theophilux Study Hub, how are page sequences maintained?",
-                optionA = "They are randomly shuffled on every click",
-                optionB = "They are dynamically tracked via physical sensor loops",
-                optionC = "They are indexed automatically by filename with drag and drop manual adjustments",
-                optionD = "They are permanently burned into the pixel matrices of original images",
-                correctOption = "C"
-            ),
-            SavedQuestion(
-                bookId = page.bookId,
-                pageId = page.id,
-                questionText = "What is a main purpose of performing OCR / Text Recognition on uploaded pages?",
-                optionA = "To delete the original uploaded image file automatically",
-                optionB = "To support search, summaries, explains, and smart quizzing layers",
-                optionC = "To rotate the display layout by exactly 180 degrees",
-                optionD = "To upload the notes publicly to external social media feeds",
-                correctOption = "B"
-            )
-        )
-        repository.insertQuestions(fallback)
-        cachedQuizzes[page.id] = fallback
-        _quizQuestions.value = fallback
     }
 
     fun submitQuizAnswer(questionIndex: Int, answer: String) {
@@ -691,9 +654,14 @@ class StudyViewModel(private val repository: StudyRepository) : ViewModel() {
             }
 
             val introMsg = if (!text.isNullOrBlank() && !text.startsWith("[")) {
-                val prompt = "You are a friendly personal study tutor. Introduce yourself, state the topic of this page ('${page.title ?: "Page " + page.pageNumber}'), explain the core idea of the text below in 2-3 encouraging sentences, and ask the student a simple question to test their understanding. Text:\n$text"
-                val reply = GeminiClient.explainPage(prompt)
-                reply
+                val prompt = "Introduce yourself, state the topic of this page ('${page.title ?: "Page " + page.pageNumber}'), explain the core idea of the text below in 2-3 encouraging sentences, and ask the student a simple question to test their understanding.\n\nText:\n$text"
+                com.example.data.ai.AiRouter.generateRaw(
+                    prompt = prompt,
+                    systemInstruction = "You are a friendly personal study tutor.",
+                    temperature = 0.6f
+                ).getOrElse { err ->
+                    "Tutor connection issue: ${err.localizedMessage ?: "Check your API key."}"
+                }
             } else {
                 "Hi there! I am your personal tutor. Let's study '${page.title ?: "Page " + page.pageNumber}' together. Write your notes, test your memory, or ask me any question about the topic!"
             }
@@ -713,9 +681,15 @@ class StudyViewModel(private val repository: StudyRepository) : ViewModel() {
             val text = page.ocrText ?: ""
             val conversationContext = currentList.takeLast(6).joinToString("\n") { "${it.sender}: ${it.text}" }
             
-            val prompt = "You are a highly encouraging, friendly academic personal study tutor. Review the following conversation history relative to this page's study text. Respond to the student's message with a helpful, simple explanation, evaluate their understanding, clear up any mistakes in a kind manner, and ask a short interactive follow-up question. Keep your reply under 150 words.\n\nStudy Text:\n$text\n\nHistory:\n$conversationContext"
+            val prompt = "Review the following conversation history relative to this page's study text. Respond to the student's message with a helpful, simple explanation, evaluate their understanding, clear up any mistakes in a kind manner, and ask a short interactive follow-up question. Keep your reply under 150 words.\n\nStudy Text:\n$text\n\nHistory:\n$conversationContext"
             
-            val reply = GeminiClient.explainPage(prompt)
+            val reply = com.example.data.ai.AiRouter.generateRaw(
+                prompt = prompt,
+                systemInstruction = "You are a highly encouraging, friendly academic personal study tutor.",
+                temperature = 0.6f
+            ).getOrElse { err ->
+                "Tutor error: ${err.localizedMessage ?: "Check your OpenRouter or Gemini API key."}"
+            }
             val updatedList = _studyWithMeMessages.value.toMutableList()
             updatedList.add(ChatMessage("Tutor", reply))
             _studyWithMeMessages.value = updatedList
@@ -725,16 +699,32 @@ class StudyViewModel(private val repository: StudyRepository) : ViewModel() {
 
     fun loadCustomApiKey(context: Context) {
         val prefs = context.getSharedPreferences("theophilux_prefs", Context.MODE_PRIVATE)
-        val savedKey = prefs.getString("gemini_api_key", null)
-        if (!savedKey.isNullOrBlank()) {
+        val savedKey = com.example.data.OpenRouterClient.normalizeKey(prefs.getString("gemini_api_key", null))
+        if (savedKey.isNotBlank()) {
             GeminiClient.customApiKey = savedKey
         }
     }
 
     fun saveCustomApiKey(context: Context, key: String) {
+        val trimmed = com.example.data.OpenRouterClient.normalizeKey(key)
         val prefs = context.getSharedPreferences("theophilux_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putString("gemini_api_key", key).apply()
-        GeminiClient.customApiKey = key
+        prefs.edit().putString("gemini_api_key", trimmed).apply()
+        GeminiClient.customApiKey = trimmed.ifBlank { null }
+    }
+
+    fun loadCustomOpenRouterKey(context: Context) {
+        val prefs = context.getSharedPreferences("theophilux_prefs", Context.MODE_PRIVATE)
+        val savedKey = com.example.data.OpenRouterClient.normalizeKey(prefs.getString("openrouter_api_key", null))
+        if (savedKey.isNotBlank()) {
+            com.example.data.OpenRouterClient.customApiKey = savedKey
+        }
+    }
+
+    fun saveCustomOpenRouterKey(context: Context, key: String) {
+        val trimmed = com.example.data.OpenRouterClient.normalizeKey(key)
+        val prefs = context.getSharedPreferences("theophilux_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putString("openrouter_api_key", trimmed).apply()
+        com.example.data.OpenRouterClient.customApiKey = trimmed.ifBlank { null }
     }
 
     // --- Media Resource Administration & Uploading ---

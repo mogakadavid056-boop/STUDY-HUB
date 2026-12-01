@@ -707,7 +707,13 @@ fun AnimationStudioView(
                         isAiGenerating = true
                         scope.launch {
                             val prompt = "Create a detailed step-by-step 60-second educational animation frame-by-frame script for topic: '$customConceptPrompt'. Explain the visual motion, key scientific/mathematical elements occurring at 0s, 15s, 30s, and 45s, and give a concise summary statement."
-                            val result = GeminiClient.explainPage(prompt)
+                            val result = com.example.data.ai.AiRouter.generateRaw(
+                                prompt = prompt,
+                                systemInstruction = "You are an educational animation script writer.",
+                                temperature = 0.6f
+                            ).getOrElse { err ->
+                                "Script generation failed: ${err.localizedMessage ?: "Check your API key."}"
+                            }
                             aiScriptText = result
                             isAiGenerating = false
                         }
@@ -742,12 +748,17 @@ fun AnimationStudioView(
         // --- SAVE ANIMATED LESSON TO COURSE RESOURCE REPOSITORY ---
         Button(
             onClick = {
+                val richDescription = if (aiScriptText.isNotBlank()) {
+                    "${selectedPreset.description}\n\nAI Narration Guide:\n$aiScriptText"
+                } else {
+                    selectedPreset.description
+                }
                 viewModel.addMediaResource(
                     bookId = book.id,
-                    title = "Animated Simulation: ${selectedPreset.title}",
-                    description = selectedPreset.description,
-                    type = "Video",
-                    externalUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    title = "Interactive Simulation: ${selectedPreset.title}",
+                    description = richDescription,
+                    type = "Notes",
+                    externalUrl = "animation://${selectedPreset.id}",
                     context = context
                 )
                 Toast.makeText(context, "💾 Animated Video Lesson saved to '${book.title}' resources!", Toast.LENGTH_LONG).show()

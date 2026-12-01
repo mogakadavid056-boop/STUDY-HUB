@@ -20,6 +20,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
 import com.example.BuildConfig
+import com.example.data.ai.AiRouter
+import com.example.data.config.AiConfig
+import retrofit2.http.Path
 
 // --- Gemini Request/Response Models for Moshi ---
 
@@ -65,8 +68,9 @@ data class GeminiCandidate(
 
 // --- Interface for Retrofit ---
 interface GeminiApiService {
-    @POST("v1beta/models/gemini-1.5-flash:generateContent")
+    @POST("v1beta/models/{model}:generateContent")
     suspend fun generateContent(
+        @Path("model") model: String,
         @Query("key") apiKey: String,
         @Body request: GeminiRequest
     ): GeminiResponse
@@ -85,21 +89,19 @@ data class GeneratedQuestion(
 )
 
 object GeminiClient {
-    private const val BASE_URL = "https://generativelanguage.googleapis.com/"
-
     private val moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
         .build()
 
     private val okHttpClient = OkHttpClient.Builder()
-        .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(AiConfig.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(AiConfig.READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .writeTimeout(AiConfig.WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
     private val service: GeminiApiService by lazy {
         Retrofit.Builder()
-            .baseUrl(BASE_URL)
+            .baseUrl(AiConfig.GEMINI_API_BASE_URL)
             .client(okHttpClient)
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
@@ -107,13 +109,86 @@ object GeminiClient {
     }
 
     var customApiKey: String? = null
+    var activeModelId: String = AiConfig.DEFAULT_GEMINI_MODEL
+
+    fun hasConfiguredDirectKey(): Boolean {
+        val key = getApiKey()
+        return key.isNotBlank() &&
+            key != "MY_GEMINI_API_KEY" &&
+            !key.startsWith("sk-or-", ignoreCase = true)
+    }
+
+    fun hasConfiguredApiKey(): Boolean = AiRouter.hasConfiguredProvider()
 
     private fun getApiKey(): String {
-        val custom = customApiKey
-        if (!custom.isNullOrBlank()) {
-            return custom.trim()
+        val custom = OpenRouterClient.normalizeKey(customApiKey)
+        if (custom.isNotBlank()) {
+            return custom
         }
-        return BuildConfig.GEMINI_API_KEY
+        return OpenRouterClient.normalizeKey(BuildConfig.GEMINI_API_KEY)
+    }
+
+    suspend fun generateRaw(
+        prompt: String,
+        systemInstruction: String? = null,
+        temperature: Float = 0.4f,
+        responseMimeType: String? = null,
+        modelId: String = activeModelId
+    ): Result<String> {
+        return if (AiRouter.shouldUseOpenRouter()) {
+            OpenRouterClient.generateRaw(
+                prompt = prompt,
+                systemInstruction = systemInstruction,
+                temperature = temperature,
+                responseMimeType = responseMimeType
+            )
+        } else {
+            generateDirectRaw(prompt, systemInstruction, temperature, responseMimeType, modelId)
+        }
+    }
+
+    suspend fun generateDirectRaw(
+        prompt: String,
+        systemInstruction: String? = null,
+        temperature: Float = 0.4f,
+        responseMimeType: String? = null,
+        modelId: String = activeModelId
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = getApiKey()
+        if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY" || apiKey.startsWith("sk-or-", ignoreCase = true)) {
+            return@withContext Result.failure(
+                IllegalStateException("Gemini API key is not configured.")
+            )
+        }
+        val request = GeminiRequest(
+            contents = listOf(GeminiContent(parts = listOf(GeminiPart(text = prompt)))),
+            systemInstruction = systemInstruction?.takeIf { it.isNotBlank() }?.let {
+                GeminiContent(parts = listOf(GeminiPart(text = it)))
+            },
+            generationConfig = GeminiGenerationConfig(
+                responseMimeType = responseMimeType,
+                temperature = temperature
+            )
+        )
+        try {
+            val response = service.generateContent(modelId, apiKey, request)
+            val text = response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text?.trim()
+            if (text.isNullOrBlank()) {
+                Result.failure(IllegalStateException("Empty response from Gemini."))
+            } else {
+                Result.success(text)
+            }
+        } catch (e: retrofit2.HttpException) {
+            val raw = try {
+                e.response()?.errorBody()?.string().orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            val parsed = OpenRouterClient.extractErrorMessage(raw)
+            Result.failure(IllegalStateException("Gemini HTTP ${e.code()}: $parsed"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     /**
@@ -156,7 +231,11 @@ object GeminiClient {
     /**
      * Performs optical character recognition on local image file using Gemini 3.5 Flash.
      */
-    suspend fun performOcr(filePath: String): String = withContext(Dispatchers.IO) {
+    suspend fun performOcr(filePath: String): String {
+        return AiRouter.performOcr(filePath)
+    }
+
+    suspend fun performDirectOcr(filePath: String): String = withContext(Dispatchers.IO) {
         val apiKey = getApiKey()
         if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") {
             return@withContext "[API Key missing. Please set your GEMINI_API_KEY in the Secrets Panel to perform OCR.]"
@@ -180,8 +259,8 @@ object GeminiClient {
         )
 
         try {
-            val response = service.generateContent(apiKey, request)
-            response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text 
+            val response = service.generateContent(activeModelId, apiKey, request)
+            response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text
                 ?: "[No text detected on this page.]"
         } catch (e: Exception) {
             e.printStackTrace()
@@ -192,63 +271,36 @@ object GeminiClient {
     /**
      * Explains the extracted text content in simple, structured terms.
      */
-    suspend fun explainPage(ocrText: String): String = withContext(Dispatchers.IO) {
-        val apiKey = getApiKey()
-        if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") {
-            return@withContext "[API Key missing. Please set your GEMINI_API_KEY in the Secrets Panel to get AI Explanations.]"
-        }
-
+    suspend fun explainPage(ocrText: String): String {
         val prompt = "Explain the following study material in very simple, accessible language. Strictly structure your response under these headers using Markdown:\n\n" +
                 "### 💡 What It Means\n[Provide a clear, simple breakdown in 1-2 paragraphs]\n\n" +
                 "### 🔑 Core Concepts\n[Bullet point the critical terms and definitions]\n\n" +
                 "### ✏️ Practical Example\n[Give an illustrative code block, math equation, or scenario showing the concept in action]\n\n" +
                 "### 🌍 Real-World Application\n[Explain where and how this is used in modern industries or everyday life]\n\n" +
-                "### 🧠 What to Remember\n[The absolute must-remember takeaways for an exam]"
+                "### 🧠 What to Remember\n[The absolute must-remember takeaways for an exam]\n\n" +
+                "Study Content:\n$ocrText"
 
-        val request = GeminiRequest(
-            contents = listOf(
-                GeminiContent(parts = listOf(GeminiPart(text = ocrText)))
-            ),
-            systemInstruction = GeminiContent(parts = listOf(GeminiPart(text = "You are a world-class academic personal tutor."))),
-            generationConfig = GeminiGenerationConfig(temperature = 0.7f)
-        )
-
-        try {
-            val response = service.generateContent(apiKey, request)
-            response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text 
-                ?: "[Failed to generate explanation.]"
-        } catch (e: Exception) {
-            e.printStackTrace()
-            "[Explanation failed: ${e.localizedMessage ?: "Connection error"}]"
+        return AiRouter.generateRaw(
+            prompt = prompt,
+            systemInstruction = "You are a world-class academic personal tutor.",
+            temperature = 0.7f
+        ).getOrElse { err ->
+            "[Explanation failed: ${err.localizedMessage ?: "Connection error"}]"
         }
     }
 
     /**
      * Generates a text-based ASCII educational diagram explaining the core concepts.
      */
-    suspend fun generateDiagram(ocrText: String): String = withContext(Dispatchers.IO) {
-        val apiKey = getApiKey()
-        if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") {
-            return@withContext "Set your GEMINI_API_KEY to generate smart diagrams."
-        }
-
+    suspend fun generateDiagram(ocrText: String): String {
         val prompt = "Based on the following textbook content, create an educational text-based flow-diagram or block diagram using clean Unicode characters (like ┌, ┐, └, ┘, ├, ┤, ─, │) and arrows (↓, →, ←, ↑). The diagram must be responsive and slim enough to fit on a vertical mobile phone screen (max 45 characters wide). Provide ONLY the diagram drawing; do not add markdown code blocks or explanations:\n\n$ocrText"
 
-        val request = GeminiRequest(
-            contents = listOf(
-                GeminiContent(parts = listOf(GeminiPart(text = prompt)))
-            ),
-            systemInstruction = GeminiContent(parts = listOf(GeminiPart(text = "You are an expert educational illustrator producing clean text-art diagrams."))),
-            generationConfig = GeminiGenerationConfig(temperature = 0.4f)
-        )
-
-        try {
-            val response = service.generateContent(apiKey, request)
-            response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text?.trim()
-                ?: "Failed to draw diagram."
-        } catch (e: Exception) {
-            e.printStackTrace()
-            "Diagram drawing failed: ${e.localizedMessage}"
+        return AiRouter.generateRaw(
+            prompt = prompt,
+            systemInstruction = "You are an expert educational illustrator producing clean text-art diagrams.",
+            temperature = 0.4f
+        ).getOrElse { err ->
+            "Diagram drawing failed: ${err.localizedMessage}"
         }
     }
 
@@ -256,8 +308,7 @@ object GeminiClient {
      * Generates multiple-choice questions in JSON format based on study content.
      */
     suspend fun generateQuestions(ocrText: String, difficulty: String = "Medium"): List<GeneratedQuestion> = withContext(Dispatchers.IO) {
-        val apiKey = getApiKey()
-        if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") {
+        if (!AiRouter.hasConfiguredProvider()) {
             return@withContext emptyList()
         }
 
@@ -275,21 +326,26 @@ object GeminiClient {
                 "]\n\n" +
                 "Do not include any wrapping like ```json or markdown tags, return raw JSON string only. Content:\n\n$ocrText"
 
-        val request = GeminiRequest(
-            contents = listOf(
-                GeminiContent(parts = listOf(GeminiPart(text = prompt)))
-            ),
-            generationConfig = GeminiGenerationConfig(
-                responseMimeType = "application/json",
-                temperature = 0.6f
-            )
-        )
-
         try {
-            val response = service.generateContent(apiKey, request)
-            val jsonString = response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text?.trim()
-                ?: return@withContext emptyList()
-            
+            val rawText = AiRouter.generateRaw(
+                prompt = prompt,
+                systemInstruction = "You generate multiple-choice study questions as a raw JSON array.",
+                temperature = 0.6f,
+                responseMimeType = "application/json"
+            ).getOrNull() ?: return@withContext emptyList()
+
+            val stripped = rawText
+                .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s*```$"), "")
+                .trim()
+            val startIdx = stripped.indexOf('[')
+            val endIdx = stripped.lastIndexOf(']')
+            val jsonString = if (startIdx >= 0 && endIdx > startIdx) {
+                stripped.substring(startIdx, endIdx + 1)
+            } else {
+                stripped
+            }
+
             val type = Types.newParameterizedType(List::class.java, GeneratedQuestion::class.java)
             val adapter = moshi.adapter<List<GeneratedQuestion>>(type)
             adapter.fromJson(jsonString) ?: emptyList()

@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Theophilux Study Hub"
+rootProject.name = "Theophilux Study"
 
 include(":app")

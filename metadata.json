@@ -1,6 +1,6 @@
 {
-  "name": "Theophilux Study Hub",
-  "description": "A premium academic digital library with page scanning, automatic ordering, and AI-powered understanding.",
+  "name": "Theophilux Study",
+  "description": "A degree-wide, lecturer-first academic study companion for BSc Geography at Pwani University, Kenya.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -26,6 +26,9 @@ interface MediaDao {
     @Query("SELECT * FROM media_resources WHERE id = :id")
     suspend fun getResourceById(id: Int): MediaResource?
 
+    @Query("SELECT * FROM media_resources WHERE unitId = :unitId ORDER BY sortOrder ASC, id ASC")
+    fun getResourcesForUnit(unitId: Long): Flow<List<MediaResource>>
+
     @Query("SELECT * FROM media_resources")
     fun getAllResources(): Flow<List<MediaResource>>
 

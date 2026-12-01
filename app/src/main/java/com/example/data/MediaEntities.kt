@@ -5,7 +5,10 @@ import androidx.room.PrimaryKey
 import androidx.room.ForeignKey
 import androidx.room.Index
 
-@Entity(tableName = "media_resources")
+@Entity(
+    tableName = "media_resources",
+    indices = [Index(value = ["unitId"])]
+)
 data class MediaResource(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
     val title: String,
@@ -20,7 +23,9 @@ data class MediaResource(
     val fileSize: Long = 0,
     val mimeType: String? = null,
     val sortOrder: Int = 0,
-    val dateCreated: Long = System.currentTimeMillis()
+    val dateCreated: Long = System.currentTimeMillis(),
+    val unitId: Long? = null,
+    val topicId: Long? = null
 )
 
 @Entity(

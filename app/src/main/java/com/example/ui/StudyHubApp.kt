@@ -389,6 +389,7 @@ fun StudyHubApp(viewModel: StudyViewModel) {
 
         // 0. Custom API Key Fallback & Supabase Cloud configuration Dialog
         if (showKeyConfigDialog) {
+            var enteredOpenRouterKey by remember { mutableStateOf(com.example.data.OpenRouterClient.customApiKey ?: "") }
             var enteredKey by remember { mutableStateOf(com.example.data.GeminiClient.customApiKey ?: "") }
             var enteredSupaUrl by remember { mutableStateOf(com.example.data.SupabaseClient.projectUrl ?: "") }
             var enteredSupaKey by remember { mutableStateOf(com.example.data.SupabaseClient.anonKey ?: "") }
@@ -412,7 +413,25 @@ fun StudyHubApp(viewModel: StudyViewModel) {
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
-                            text = "💡 GEMINI AI KEY",
+                            text = "🤖 OPENROUTER AI KEY (AGENT)",
+                            fontWeight = FontWeight.Bold,
+                            color = GoldPrimary,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        OutlinedTextField(
+                            value = enteredOpenRouterKey,
+                            onValueChange = { enteredOpenRouterKey = it },
+                            label = { Text("Paste OpenRouter Key (sk-or-v1-...) here...", color = if (isDarkMode) TextMediumContrast else Color.Gray) },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GoldPrimary,
+                                unfocusedBorderColor = if (isDarkMode) GlassBorderGold else Color.LightGray,
+                                focusedTextColor = MaterialTheme.colorScheme.onSurface
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Text(
+                            text = "💡 GEMINI AI KEY (OPTIONAL)",
                             fontWeight = FontWeight.Bold,
                             color = GoldPrimary,
                             style = MaterialTheme.typography.labelSmall
@@ -492,6 +511,7 @@ fun StudyHubApp(viewModel: StudyViewModel) {
                 confirmButton = {
                     Button(
                         onClick = {
+                            viewModel.saveCustomOpenRouterKey(context, enteredOpenRouterKey)
                             viewModel.saveCustomApiKey(context, enteredKey)
                             viewModel.saveSupabaseConfig(context, enteredSupaUrl, enteredSupaKey)
                             Toast.makeText(context, "Cloud configurations updated!", Toast.LENGTH_SHORT).show()
@@ -505,6 +525,7 @@ fun StudyHubApp(viewModel: StudyViewModel) {
                 dismissButton = {
                     TextButton(
                         onClick = {
+                            viewModel.saveCustomOpenRouterKey(context, "")
                             viewModel.saveCustomApiKey(context, "")
                             viewModel.saveSupabaseConfig(context, "", "")
                             Toast.makeText(context, "All local credential configs cleared.", Toast.LENGTH_SHORT).show()

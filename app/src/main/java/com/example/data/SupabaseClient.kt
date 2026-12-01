@@ -1,5 +1,8 @@
 package com.example.data
 
+import com.example.data.academic.AcademicUnitEntity
+import com.example.data.academic.StudyDocumentEntity
+import com.example.data.academic.StudyGoalEntity
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.OkHttpClient
@@ -25,6 +28,30 @@ interface SupabaseApiService {
         @Header("Authorization") bearerToken: String,
         @Header("Prefer") resolution: String = "resolution=merge-duplicates",
         @Body resources: List<MediaResource>
+    )
+
+    @POST("rest/v1/academic_units")
+    suspend fun upsertAcademicUnits(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Header("Prefer") resolution: String = "resolution=merge-duplicates",
+        @Body units: List<AcademicUnitEntity>
+    )
+
+    @POST("rest/v1/study_documents")
+    suspend fun upsertStudyDocuments(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Header("Prefer") resolution: String = "resolution=merge-duplicates",
+        @Body documents: List<StudyDocumentEntity>
+    )
+
+    @POST("rest/v1/study_goals")
+    suspend fun upsertStudyGoals(
+        @Header("apikey") apiKey: String,
+        @Header("Authorization") bearerToken: String,
+        @Header("Prefer") resolution: String = "resolution=merge-duplicates",
+        @Body goals: List<StudyGoalEntity>
     )
 }
 

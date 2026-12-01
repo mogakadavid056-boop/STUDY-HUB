@@ -1,18 +1,22 @@
 package com.example.ui.theme
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 
-private val DarkGoldColorScheme = darkColorScheme(
+private val DarkAcademicColorScheme = darkColorScheme(
     primary = GoldPrimary,
     onPrimary = ObsidianDark,
-    primaryContainer = GoldDark,
+    primaryContainer = ObsidianLight,
     onPrimaryContainer = GoldLight,
     secondary = GoldMedium,
     onSecondary = ObsidianDark,
+    secondaryContainer = ObsidianLight,
+    onSecondaryContainer = TextHighContrast,
     tertiary = GoldLight,
     onTertiary = ObsidianDark,
     background = ObsidianDark,
@@ -21,37 +25,54 @@ private val DarkGoldColorScheme = darkColorScheme(
     onSurface = TextHighContrast,
     surfaceVariant = ObsidianLight,
     onSurfaceVariant = TextMediumContrast,
-    outline = GoldDark
+    outline = GlassBorderGold,
+    outlineVariant = GlassBorderWhite,
+    error = StatusNeedsHelpRed,
+    onError = ObsidianDark
 )
 
-private val LightGoldColorScheme = lightColorScheme(
-    primary = GoldPrimary,
-    onPrimary = ObsidianDark,
+private val LightAcademicColorScheme = lightColorScheme(
+    primary = GoldDark,
+    onPrimary = NotebookPaperCard,
     primaryContainer = GoldLight,
-    onPrimaryContainer = GoldDark,
-    secondary = GoldMedium,
-    onSecondary = ObsidianDark,
+    onPrimaryContainer = InkDark,
+    secondary = GoldPrimary,
+    onSecondary = InkDark,
+    secondaryContainer = NotebookPaperLine,
+    onSecondaryContainer = InkDark,
     tertiary = GoldDark,
-    onTertiary = Color.White,
-    background = NotebookPaperBg, // Cream paper look for Light Mode
-    onBackground = ObsidianDark,
-    surface = Color(0xFFFFFDF9), // Pure white paper surface
-    onSurface = ObsidianDark,
-    surfaceVariant = Color(0xFFF3EEE3), // Warm gray card outline
-    onSurfaceVariant = Color(0xFF55524A), // Muted dark text
-    outline = GoldDark
+    onTertiary = NotebookPaperCard,
+    background = NotebookPaperBg,
+    onBackground = InkDark,
+    surface = NotebookPaperCard,
+    onSurface = InkDark,
+    surfaceVariant = NotebookPaperBg,
+    onSurfaceVariant = InkMuted,
+    outline = GoldDark,
+    outlineVariant = NotebookPaperLine,
+    error = StatusNeedsHelpRed,
+    onError = NotebookPaperCard
+)
+
+private val AcademicShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(18.dp),
+    extraLarge = RoundedCornerShape(24.dp)
 )
 
 @Composable
 fun MyApplicationTheme(
-    darkTheme: Boolean = true, // Toggled dynamically from ViewModel state
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkGoldColorScheme else LightGoldColorScheme
-    
+    val colorScheme = if (darkTheme) DarkAcademicColorScheme else LightAcademicColorScheme
+
     MaterialTheme(
         colorScheme = colorScheme,
         typography = Typography,
+        shapes = AcademicShapes,
         content = content
     )
 }

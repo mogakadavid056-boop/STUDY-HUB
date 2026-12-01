@@ -4,8 +4,13 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import com.example.data.academic.MediaDatabaseMigrations
 
-@Database(entities = [MediaResource::class, MediaProgress::class], version = 1, exportSchema = false)
+@Database(
+    entities = [MediaResource::class, MediaProgress::class],
+    version = 2,
+    exportSchema = true
+)
 abstract class MediaDatabase : RoomDatabase() {
 
     abstract fun mediaDao(): MediaDao
@@ -21,8 +26,8 @@ abstract class MediaDatabase : RoomDatabase() {
                     MediaDatabase::class.java,
                     "media_database"
                 )
-                .fallbackToDestructiveMigration() // Isolated database, safe to destructively migrate if ever edited
-                .build()
+                    .addMigrations(MediaDatabaseMigrations.MIGRATION_1_2)
+                    .build()
                 INSTANCE = instance
                 instance
             }
