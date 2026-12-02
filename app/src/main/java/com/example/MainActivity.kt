@@ -14,6 +14,7 @@ import com.example.data.StudyRepository
 import com.example.data.academic.AcademicRepository
 import com.example.data.ai.AiRouter
 import com.example.data.config.AcademicConfigStore
+import com.example.data.diagnostics.CrashDiagnostics
 import com.example.ui.StudyViewModel
 import com.example.ui.StudyViewModelFactory
 import com.example.ui.TheophiluxStudyApp
@@ -26,7 +27,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val database = StudyDatabase.getDatabase(applicationContext)
+        CrashDiagnostics.record("STARTUP", "Initializing Theophilux Study Hub")
+        val database = try {
+            StudyDatabase.getDatabase(applicationContext)
+        } catch (t: Throwable) {
+            CrashDiagnostics.record("DATABASE", "Database open error, creating safety backup", severity = "ERROR", throwable = t)
+            CrashDiagnostics.backupDatabaseFile(applicationContext, "study_hub_database")
+            throw t
+        }
         val mediaDatabase = MediaDatabase.getDatabase(applicationContext)
         val legacyRepository = StudyRepository(database.studyDao(), mediaDatabase.mediaDao())
         val academicConfigStore = AcademicConfigStore(applicationContext)

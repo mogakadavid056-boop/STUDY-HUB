@@ -49,7 +49,7 @@ class DatabaseMigrationTest {
         createLegacyStudyDbV1(context, dbFile)
 
         val migratedDb = Room.databaseBuilder(context, StudyDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(StudyDatabaseMigrations.MIGRATION_1_2)
+            .addMigrations(StudyDatabaseMigrations.MIGRATION_1_2, StudyDatabaseMigrations.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 
@@ -73,7 +73,7 @@ class DatabaseMigrationTest {
             assertEquals(1, questions.size)
             assertEquals("A", questions[0].correctOption)
 
-            // Verify all 14 new academic tables accept reads & relational inserts cleanly
+            // Verify all academic tables accept reads & relational inserts cleanly including v3 hash columns
             val hierarchyDao = migratedDb.academicHierarchyDao()
             val learningDao = migratedDb.academicLearningDao()
 
@@ -108,13 +108,16 @@ class DatabaseMigrationTest {
                     topicId = topicId,
                     title = "Lecture 1 Notes",
                     documentType = "LECTURE_NOTES",
-                    legacyBookId = books[0].id
+                    legacyBookId = books[0].id,
+                    contentHash = "sha256_abc123",
+                    importStatus = "COMPLETED"
                 )
             )
             val docPageId = hierarchyDao.insertDocumentPage(
                 DocumentPageEntity(documentId = docId, pageNumber = 1, legacyPageId = pages[0].id)
             )
             assertTrue(docPageId > 0)
+            assertNotNull(hierarchyDao.findDocumentByHashSync(unitId, "sha256_abc123"))
 
             val sessionId = learningDao.insertStudySession(
                 StudySessionEntity(unitId = unitId, topicId = topicId, documentId = docId, activityType = "READING", durationSeconds = 600)
@@ -150,6 +153,79 @@ class DatabaseMigrationTest {
             assertNotNull(hierarchyDao.getUnitByIdSync(unitId))
         } finally {
             migratedDb.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun `studyDatabase migration 2 to 3 preserves existing documents and initializes hash columns`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_test_v2_v3_${System.nanoTime()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+
+        // Create a v1 schema, migrate it to v2 cleanly, insert v2 document, then upgrade v2 -> v3
+        createLegacyStudyDbV1(context, dbFile)
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbFile.absolutePath)
+                .callback(object : SupportSQLiteOpenHelper.Callback(2) {
+                    override fun onCreate(db: SupportSQLiteDatabase) = Unit
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                        if (oldVersion == 1 && newVersion == 2) {
+                            StudyDatabaseMigrations.MIGRATION_1_2.migrate(db)
+                        }
+                    }
+                })
+                .build()
+        )
+        val writableV2 = helper.writableDatabase
+        writableV2.execSQL(
+            """
+            INSERT INTO `academic_programmes` (`id`, `code`, `name`, `shortName`, `institution`, `facultyOrSchool`, `totalYears`, `isActive`, `createdAt`, `updatedAt`, `syncStatus`, `remoteId`)
+            VALUES (1, 'BSC_GEO', 'Bachelor of Science in Geography', 'BSc Geography', 'Pwani University, Kenya', 'School of Humanities & Social Sciences', 4, 1, 1000, 1000, 'LOCAL', NULL)
+            """.trimIndent()
+        )
+        writableV2.execSQL(
+            """
+            INSERT INTO `academic_years` (`id`, `programmeId`, `yearNumber`, `label`, `academicCalendarYear`, `isCurrent`, `createdAt`, `updatedAt`)
+            VALUES (1, 1, 1, 'Year 1', '', 1, 1000, 1000)
+            """.trimIndent()
+        )
+        writableV2.execSQL(
+            """
+            INSERT INTO `academic_semesters` (`id`, `academicYearId`, `semesterNumber`, `name`, `startDateEpochMs`, `endDateEpochMs`, `isCurrent`, `createdAt`, `updatedAt`)
+            VALUES (1, 1, 1, 'Semester 1', NULL, NULL, 1, 1000, 1000)
+            """.trimIndent()
+        )
+        writableV2.execSQL(
+            """
+            INSERT INTO `academic_units` (`id`, `semesterId`, `unitCode`, `officialTitle`, `description`, `lecturerName`, `lecturerContact`, `creditHours`, `learningOutcomes`, `courseOutlineText`, `syllabusSourceDocId`, `isOfficialVerified`, `legacyBookId`, `timetableSlot`, `cat1DateEpochMs`, `cat2DateEpochMs`, `examDateEpochMs`, `progressPercent`, `createdAt`, `updatedAt`, `syncStatus`, `remoteId`)
+            VALUES (1, 1, 'AGEG 102', 'Human Geography', '', 'Dr. Test', '', 3.0, '', '', NULL, 1, NULL, '', NULL, NULL, NULL, 0, 1000, 1000, 'LOCAL', NULL)
+            """.trimIndent()
+        )
+        writableV2.execSQL(
+            """
+            INSERT INTO `study_documents` (`id`, `unitId`, `topicId`, `title`, `documentType`, `sourceAuthority`, `lecturerOrAuthor`, `filePath`, `mimeType`, `fileSizeBytes`, `pageCount`, `extractedFullText`, `ocrStatus`, `isAvailableOffline`, `lastOpenedPage`, `legacyBookId`, `createdAt`, `updatedAt`, `syncStatus`, `remoteId`)
+            VALUES (1, 1, NULL, 'Settlement Lecture 1', 'LECTURE_NOTES', 'LECTURER_OFFICIAL', 'Dr. Test', NULL, 'text/plain', 200, 1, 'Urban hierarchy models', 'COMPLETED', 1, 1, NULL, 1000, 1000, 'LOCAL', NULL)
+            """.trimIndent()
+        )
+        writableV2.close()
+        helper.close()
+
+        val upgradedV3 = Room.databaseBuilder(context, StudyDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(StudyDatabaseMigrations.MIGRATION_1_2, StudyDatabaseMigrations.MIGRATION_2_3)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val docs = upgradedV3.academicHierarchyDao().getDocumentsForUnit(1L).first()
+            assertEquals(1, docs.size)
+            assertEquals("Settlement Lecture 1", docs[0].title)
+            assertEquals("COMPLETED", docs[0].importStatus)
+            assertNull(docs[0].contentHash)
+        } finally {
+            upgradedV3.close()
             dbFile.delete()
         }
     }

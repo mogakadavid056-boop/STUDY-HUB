@@ -19,6 +19,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.GeminiClient
 import com.example.data.OpenRouterClient
 import com.example.data.ai.AiRouter
+import com.example.data.config.AiConfig
+import com.example.data.revision.RevisionTaskKind
+import com.example.ui.components.CentralizedUploadDialog
 import com.example.ui.components.PeriodSelectorDialog
 import com.example.ui.navigation.StudyDestination
 import com.example.ui.screens.*
@@ -62,6 +65,9 @@ fun TheophiluxStudyApp(
     val allCards by academicViewModel.allRevisionCards.collectAsStateWithLifecycle()
     val streakSummary by academicViewModel.streakSummary.collectAsStateWithLifecycle()
     val legacyBooks by academicViewModel.allLegacyBooks.collectAsStateWithLifecycle()
+    val allMediaResources by academicViewModel.allMediaResources.collectAsStateWithLifecycle()
+    val mediaProgressMap by academicViewModel.mediaProgressMap.collectAsStateWithLifecycle()
+    val todayRevisionPlan by academicViewModel.todayRevisionPlan.collectAsStateWithLifecycle()
 
     val selectedUnit by academicViewModel.selectedUnit.collectAsStateWithLifecycle()
     val selectedUnitTopics by academicViewModel.selectedUnitTopics.collectAsStateWithLifecycle()
@@ -69,6 +75,7 @@ fun TheophiluxStudyApp(
     val selectedUnitAssessments by academicViewModel.selectedUnitAssessments.collectAsStateWithLifecycle()
     val selectedUnitMedia by academicViewModel.selectedUnitMediaResources.collectAsStateWithLifecycle()
     val isImporting by academicViewModel.isImportingDocument.collectAsStateWithLifecycle()
+    val importJobs by academicViewModel.importJobs.collectAsStateWithLifecycle()
 
     val selectedDocument by academicViewModel.selectedDocument.collectAsStateWithLifecycle()
     val selectedDocumentPages by academicViewModel.selectedDocumentPages.collectAsStateWithLifecycle()
@@ -91,10 +98,21 @@ fun TheophiluxStudyApp(
     var currentDestination by remember { mutableStateOf<StudyDestination>(StudyDestination.Home) }
     var previousPrimaryTab by remember { mutableStateOf<StudyDestination>(StudyDestination.Home) }
     var showPeriodDialog by remember { mutableStateOf(false) }
+    var showUploadMaterialsDialog by remember { mutableStateOf(false) }
     var credentialsRevision by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(config.aiProvider, config.activeGeminiModel, config.activeOpenRouterModel) {
+    val activeResponseMode = remember(config.aiResponseMode) {
+        AiConfig.ResponseMode.fromName(config.aiResponseMode)
+    }
+
+    LaunchedEffect(
+        config.aiProvider,
+        config.activeGeminiModel,
+        config.activeOpenRouterModel,
+        config.aiResponseMode
+    ) {
         AiRouter.preferredProvider = config.aiProvider
+        AiRouter.activeResponseMode = AiConfig.ResponseMode.fromName(config.aiResponseMode)
         GeminiClient.activeModelId = config.activeGeminiModel
         OpenRouterClient.activeModelId = config.activeOpenRouterModel
     }
@@ -127,7 +145,7 @@ fun TheophiluxStudyApp(
     )
 
     BackHandler(enabled = !isPrimaryScreen) {
-        when (val dest = currentDestination) {
+        when (currentDestination) {
             is StudyDestination.DocumentReader -> {
                 academicViewModel.flushStudySessionTimer()
                 val unitId = selectedDocument?.unitId
@@ -242,9 +260,26 @@ fun TheophiluxStudyApp(
                                         dueCardsCount = dueCards.size,
                                         streakSummary = streakSummary,
                                         unbridgedLegacyBooks = unbridgedLegacyBooks,
+                                        todayRevisionPlan = todayRevisionPlan,
+                                        recentMedia = allMediaResources,
+                                        mediaProgressMap = mediaProgressMap,
+                                        isImporting = isImporting,
                                         onOpenPeriodSelector = { showPeriodDialog = true },
                                         onOpenUnit = { openUnit(it) },
                                         onOpenDocument = { openDocument(it) },
+                                        onOpenUploadMaterials = { showUploadMaterialsDialog = true },
+                                        onExecuteRevisionTask = { task ->
+                                            when (task.kind) {
+                                                RevisionTaskKind.DUE_CARDS -> currentDestination = StudyDestination.RevisionHub
+                                                RevisionTaskKind.CONTINUE_DOCUMENT -> task.documentId?.let { openDocument(it) }
+                                                    ?: task.unitId?.let { openUnit(it) }
+                                                RevisionTaskKind.UPCOMING_EXAM,
+                                                RevisionTaskKind.WEAK_TOPIC,
+                                                RevisionTaskKind.CONTINUE_MEDIA,
+                                                RevisionTaskKind.UNSTUDIED_TOPIC -> task.unitId?.let { openUnit(it) }
+                                                    ?: run { currentDestination = StudyDestination.RevisionHub }
+                                            }
+                                        },
                                         onNavigateMyUnits = { navigateToPrimary(StudyDestination.MyUnits) },
                                         onNavigateRevision = { currentDestination = StudyDestination.RevisionHub },
                                         onNavigateLibrary = { currentDestination = StudyDestination.AcademicLibrary },
@@ -294,7 +329,8 @@ fun TheophiluxStudyApp(
                                         credentialsRevision,
                                         config.aiProvider,
                                         config.activeOpenRouterModel,
-                                        config.activeGeminiModel
+                                        config.activeGeminiModel,
+                                        config.aiResponseMode
                                     ) {
                                         AiRouter.activeAgentSummary()
                                     }
@@ -305,8 +341,15 @@ fun TheophiluxStudyApp(
                                         isLoading = isTutorLoading,
                                         hasApiKey = hasActiveKey,
                                         activeAgentSummary = agentSummary,
+                                        responseMode = activeResponseMode,
+                                        onSetResponseMode = { academicViewModel.setAiResponseMode(it) },
                                         onSelectUnit = { academicViewModel.selectTutorUnit(it) },
                                         onAskQuestion = { prompt, mode -> academicViewModel.askTutor(prompt, mode) },
+                                        onCancelRequest = { academicViewModel.cancelTutorRequest() },
+                                        onSaveFlashcard = { front, back ->
+                                            val uId = tutorUnitId ?: return@AiTutorScreen
+                                            academicViewModel.addRevisionCard(uId, front, back, "AI_FLASHCARD")
+                                        },
                                         onClearChat = { academicViewModel.clearTutorChat() },
                                         onOpenSettings = { navigateToPrimary(StudyDestination.Profile) }
                                     )
@@ -339,6 +382,7 @@ fun TheophiluxStudyApp(
                                     ProfileSettingsScreen(
                                         config = config,
                                         credentialsRevision = credentialsRevision,
+                                        aiCacheHits = AiRouter.cacheHitCount,
                                         onUpdateProfile = { name, reg -> academicViewModel.updateStudentProfile(name, reg) },
                                         onUpdateProgramme = { inst, code, name, short, yrs ->
                                             academicViewModel.updateProgrammeIdentity(inst, code, name, short, yrs)
@@ -347,6 +391,8 @@ fun TheophiluxStudyApp(
                                         onSetDailyTarget = { academicViewModel.setDailyTargetMinutes(it) },
                                         onToggleTheme = { academicViewModel.toggleTheme() },
                                         onSetAiProvider = { academicViewModel.setAiProvider(it) },
+                                        onSetAiResponseMode = { academicViewModel.setAiResponseMode(it) },
+                                        onClearAiCache = { AiRouter.clearCache() },
                                         onSetGeminiModel = { academicViewModel.setGeminiModel(it) },
                                         onSetOpenRouterModel = { academicViewModel.setOpenRouterModel(it) },
                                         onSaveCredentials = { gemKey, openRouterKey, supaUrl, supaKey ->
@@ -379,6 +425,7 @@ fun TheophiluxStudyApp(
                                         documents = selectedUnitDocuments,
                                         assessments = selectedUnitAssessments,
                                         mediaResources = selectedUnitMedia,
+                                        mediaProgressMap = mediaProgressMap,
                                         isImporting = isImporting,
                                         onBack = {
                                             academicViewModel.flushStudySessionTimer()
@@ -395,9 +442,9 @@ fun TheophiluxStudyApp(
                                             academicViewModel.updateTopicMastery(topic, status)
                                         },
                                         onDeleteTopic = { academicViewModel.deleteTopic(it) },
-                                        onImportPdf = { uri, title, docType, auth ->
+                                        onImportDocuments = { uris, docType, auth ->
                                             selectedUnit?.let { u ->
-                                                academicViewModel.importPdfForUnit(context, u.id, uri, title, docType, auth, u.lecturerName)
+                                                academicViewModel.importDocumentsBatch(context, u.id, uris, docType, auth, u.lecturerName)
                                             }
                                         },
                                         onImportScannedImages = { uris, title, docType, auth ->
@@ -411,6 +458,15 @@ fun TheophiluxStudyApp(
                                             }
                                         },
                                         onDeleteDocument = { academicViewModel.deleteDocument(it) },
+                                        onAddMediaResource = { title, desc, type, url, uri ->
+                                            selectedUnit?.let { u ->
+                                                academicViewModel.addUnitMediaResource(context, u.id, title, desc, type, url, uri)
+                                            }
+                                        },
+                                        onUpdateMediaProgress = { resId, pct, pos ->
+                                            academicViewModel.updateUnitMediaProgress(resId, pct, pos)
+                                        },
+                                        onDeleteMediaResource = { academicViewModel.deleteUnitMediaResource(it) },
                                         onLaunchAssessment = { assessment ->
                                             academicViewModel.selectAssessment(assessment)
                                             currentDestination = StudyDestination.Practice
@@ -533,6 +589,30 @@ fun TheophiluxStudyApp(
                         academicViewModel.setActiveYearAndSemester(yr, sem)
                     },
                     onDismiss = { showPeriodDialog = false }
+                )
+            }
+
+            if (showUploadMaterialsDialog) {
+                CentralizedUploadDialog(
+                    units = semesterUnits.ifEmpty { allUnits },
+                    defaultUnitId = selectedUnit?.id ?: semesterUnits.firstOrNull()?.id,
+                    importJobs = importJobs,
+                    onDismiss = { showUploadMaterialsDialog = false },
+                    onOpenPeriodSelector = { showPeriodDialog = true },
+                    onNavigateCreateUnit = { navigateToPrimary(StudyDestination.MyUnits) },
+                    onUploadDocumentsBatch = { unitId, uris, docType, auth, lecturer ->
+                        academicViewModel.importDocumentsBatch(context, unitId, uris, docType, auth, lecturer)
+                    },
+                    onUploadImages = { unitId, uris, title, docType, auth, lecturer ->
+                        academicViewModel.importScannedPagesForUnit(context, unitId, uris, title, docType, auth, lecturer)
+                    },
+                    onAddMediaLink = { unitId, title, desc, type, url, fileUri ->
+                        academicViewModel.addUnitMediaResource(context, unitId, title, desc, type, url, fileUri)
+                    },
+                    onRetryJob = { jobId ->
+                        academicViewModel.retryImportJob(context, jobId)
+                    },
+                    onClearCompletedJobs = { academicViewModel.clearCompletedImportJobs() }
                 )
             }
         }

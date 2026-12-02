@@ -7,6 +7,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -23,15 +24,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.MediaProgress
 import com.example.data.MediaResource
 import com.example.data.academic.AcademicUnitEntity
 import com.example.data.academic.AssessmentEntity
 import com.example.data.academic.StudyDocumentEntity
 import com.example.data.academic.UnitTopicEntity
 import com.example.data.config.AiConfig
+import com.example.media.YouTubeUrlParser
 import com.example.ui.components.*
-import com.example.ui.theme.StatusMasteredGreen
-import com.example.ui.theme.StatusNeedsHelpRed
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -41,6 +42,7 @@ fun UnitWorkspaceScreen(
     documents: List<StudyDocumentEntity>,
     assessments: List<AssessmentEntity>,
     mediaResources: List<MediaResource>,
+    mediaProgressMap: Map<Int, MediaProgress> = emptyMap(),
     isImporting: Boolean,
     onBack: () -> Unit,
     onOpenDocument: (Long) -> Unit,
@@ -48,10 +50,13 @@ fun UnitWorkspaceScreen(
     onToggleTopicCompleted: (UnitTopicEntity) -> Unit,
     onUpdateTopicMastery: (UnitTopicEntity, String) -> Unit,
     onDeleteTopic: (UnitTopicEntity) -> Unit,
-    onImportPdf: (Uri, title: String, docType: String, authority: String) -> Unit,
+    onImportDocuments: (List<Uri>, docType: String, authority: String) -> Unit,
     onImportScannedImages: (List<Uri>, title: String, docType: String, authority: String) -> Unit,
     onImportTextNote: (title: String, body: String, docType: String, authority: String) -> Unit,
     onDeleteDocument: (StudyDocumentEntity) -> Unit,
+    onAddMediaResource: (title: String, desc: String, type: String, externalUrl: String?, fileUri: Uri?) -> Unit = { _, _, _, _, _ -> },
+    onUpdateMediaProgress: (resourceId: Int, progressPercent: Int, positionSeconds: Int) -> Unit = { _, _, _ -> },
+    onDeleteMediaResource: (MediaResource) -> Unit = {},
     onLaunchAssessment: (AssessmentEntity) -> Unit,
     onGenerateAssessment: (kind: String, count: Int, durationMin: Int, difficulty: String) -> Unit,
     onOpenLegacyBook: (Int) -> Unit,
@@ -62,7 +67,13 @@ fun UnitWorkspaceScreen(
     var showAddTopicDialog by remember { mutableStateOf(false) }
     var parentTopicIdForNewSubtopic by remember { mutableStateOf<Long?>(null) }
     var showAddMaterialDialog by remember { mutableStateOf(false) }
+    var showAddMediaDialog by remember { mutableStateOf(false) }
     var showQuickAssessmentDialog by remember { mutableStateOf(false) }
+
+    // Inline playback state for Tab 3 ("Media")
+    var activeMediaId by remember(unit?.id) { mutableStateOf<Int?>(null) }
+    var audioShuffle by remember { mutableStateOf(false) }
+    var audioRepeat by remember { mutableStateOf(false) }
 
     if (unit == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -75,6 +86,7 @@ fun UnitWorkspaceScreen(
     val subtopicsByParent = remember(topics) {
         topics.filter { it.parentTopicId != null }.groupBy { it.parentTopicId!! }
     }
+    val unitAudioList = remember(mediaResources) { mediaResources.filter { it.type == "Audio" } }
 
     Scaffold(
         topBar = {
@@ -142,7 +154,7 @@ fun UnitWorkspaceScreen(
                 Tab(
                     selected = activeTab == 3,
                     onClick = { activeTab = 3 },
-                    text = { Text("Media") }
+                    text = { Text("Media (${mediaResources.size})") }
                 )
             }
 
@@ -334,7 +346,7 @@ fun UnitWorkspaceScreen(
                                 EmptyAcademicState(
                                     icon = Icons.Default.Description,
                                     title = "No unit materials imported yet",
-                                    subtitle = "Import lecturer PDFs, PowerPoint/handout scans, past papers, or your personal field notes.",
+                                    subtitle = "Import lecturer PDFs, DOCX handouts, PPTX slides, TXT notes, past papers, or scanned photos.",
                                     actionLabel = "Import Material",
                                     onAction = { showAddMaterialDialog = true }
                                 )
@@ -445,6 +457,14 @@ fun UnitWorkspaceScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
+                        item {
+                            SectionHeaderRow(
+                                title = "Audio, Video & YouTube Lectures",
+                                actionText = "+ Add Media",
+                                onActionClick = { showAddMediaDialog = true }
+                            )
+                        }
+
                         if (unit.legacyBookId != null) {
                             item {
                                 AcademicCard(highlightBorder = true) {
@@ -478,22 +498,146 @@ fun UnitWorkspaceScreen(
                                 EmptyAcademicState(
                                     icon = Icons.Default.VideoLibrary,
                                     title = "No audio or video lectures linked",
-                                    subtitle = "Link audio lectures, field videos, or open the classic multimedia studio to attach resources."
+                                    subtitle = "Link YouTube classes, MP4 field videos, or MP3/M4A lecture recordings directly inside this unit.",
+                                    actionLabel = "Add Media Lesson",
+                                    onAction = { showAddMediaDialog = true }
                                 )
                             }
                         } else {
                             items(mediaResources, key = { it.id }) { res ->
-                                AcademicCard {
-                                    Text(
-                                        text = "${res.type} · ${res.title}",
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = res.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                val progress = mediaProgressMap[res.id]
+                                val isExpanded = activeMediaId == res.id
+                                val pct = progress?.progressPercentage ?: 0
+                                val savedSec = progress?.lastPositionSeconds ?: 0
+
+                                AcademicCard(
+                                    highlightBorder = isExpanded,
+                                    onClick = {
+                                        activeMediaId = if (isExpanded) null else res.id
+                                    }
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.weight(1f),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = when (res.type) {
+                                                        "YouTube" -> Icons.Default.SmartDisplay
+                                                        "Audio" -> Icons.Default.Headset
+                                                        else -> Icons.Default.PlayCircle
+                                                    },
+                                                    contentDescription = res.type,
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "${res.type} · ${res.title}",
+                                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                    val meta = buildString {
+                                                        if (res.description.isNotBlank()) append(res.description)
+                                                        if (savedSec > 0) {
+                                                            if (isNotEmpty()) append(" · ")
+                                                            append("Resume ${formatPlaybackSeconds(savedSec)}")
+                                                        }
+                                                        if (pct > 0) {
+                                                            if (isNotEmpty()) append(" · ")
+                                                            append("$pct%")
+                                                        }
+                                                    }.ifBlank { "Tap to play inline" }
+                                                    Text(
+                                                        text = meta,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                IconButton(onClick = {
+                                                    activeMediaId = if (isExpanded) null else res.id
+                                                }) {
+                                                    Icon(
+                                                        imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.PlayArrow,
+                                                        contentDescription = if (isExpanded) "Collapse player" else "Play",
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                                IconButton(onClick = { onDeleteMediaResource(res) }) {
+                                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete media")
+                                                }
+                                            }
+                                        }
+
+                                        if (isExpanded) {
+                                            when (res.type) {
+                                                "YouTube" -> {
+                                                    val src = res.externalUrl ?: res.youtubeVideoId.orEmpty()
+                                                    YouTubePlayerCard(
+                                                        rawUrlOrId = src,
+                                                        title = res.title,
+                                                        isCompleted = pct >= 90,
+                                                        onMarkCompleted = {
+                                                            val next = if (pct >= 90) 0 else 100
+                                                            onUpdateMediaProgress(res.id, next, 0)
+                                                        }
+                                                    )
+                                                }
+                                                "Audio" -> {
+                                                    val path = res.fileUrl ?: res.externalUrl.orEmpty()
+                                                    val audioIdx = unitAudioList.indexOfFirst { it.id == res.id }
+                                                    ExoAudioPlayerPanel(
+                                                        mediaPathOrUrl = path,
+                                                        title = res.title,
+                                                        subtitle = "${unit.unitCode} · ${res.description}".trim(' ', '·'),
+                                                        initialPositionSeconds = savedSec,
+                                                        hasPrevious = audioIdx > 0,
+                                                        hasNext = audioIdx in 0 until unitAudioList.lastIndex,
+                                                        shuffleEnabled = audioShuffle,
+                                                        repeatOne = audioRepeat,
+                                                        onPrevious = {
+                                                            if (audioIdx > 0) activeMediaId = unitAudioList[audioIdx - 1].id
+                                                        },
+                                                        onNext = {
+                                                            if (audioIdx in 0 until unitAudioList.lastIndex) {
+                                                                activeMediaId = unitAudioList[audioIdx + 1].id
+                                                            }
+                                                        },
+                                                        onToggleShuffle = { audioShuffle = !audioShuffle },
+                                                        onToggleRepeat = { audioRepeat = !audioRepeat },
+                                                        onTrackEnded = {
+                                                            if (audioIdx in 0 until unitAudioList.lastIndex) {
+                                                                activeMediaId = unitAudioList[audioIdx + 1].id
+                                                            }
+                                                        },
+                                                        onProgressChanged = { newPct, newPos ->
+                                                            onUpdateMediaProgress(res.id, newPct, newPos)
+                                                        }
+                                                    )
+                                                }
+                                                else -> {
+                                                    val path = res.fileUrl ?: res.externalUrl.orEmpty()
+                                                    ExoVideoPlayerCard(
+                                                        mediaPathOrUrl = path,
+                                                        title = res.title,
+                                                        initialPositionSeconds = savedSec,
+                                                        onProgressChanged = { newPct, newPos ->
+                                                            onUpdateMediaProgress(res.id, newPct, newPos)
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -548,8 +692,8 @@ fun UnitWorkspaceScreen(
     if (showAddMaterialDialog) {
         ImportMaterialDialog(
             onDismiss = { showAddMaterialDialog = false },
-            onImportPdf = { uri, title, docType, auth ->
-                onImportPdf(uri, title, docType, auth)
+            onImportDocuments = { uris, docType, auth ->
+                onImportDocuments(uris, docType, auth)
                 showAddMaterialDialog = false
             },
             onImportImages = { uris, title, docType, auth ->
@@ -559,6 +703,17 @@ fun UnitWorkspaceScreen(
             onImportText = { title, body, docType, auth ->
                 onImportTextNote(title, body, docType, auth)
                 showAddMaterialDialog = false
+            }
+        )
+    }
+
+    if (showAddMediaDialog) {
+        AddUnitMediaDialog(
+            unitCode = unit.unitCode,
+            onDismiss = { showAddMediaDialog = false },
+            onSaveMedia = { title, desc, type, url, uri ->
+                onAddMediaResource(title, desc, type, url, uri)
+                showAddMediaDialog = false
             }
         )
     }
@@ -602,7 +757,7 @@ fun UnitWorkspaceScreen(
 @Composable
 private fun ImportMaterialDialog(
     onDismiss: () -> Unit,
-    onImportPdf: (Uri, title: String, docType: String, authority: String) -> Unit,
+    onImportDocuments: (List<Uri>, docType: String, authority: String) -> Unit,
     onImportImages: (List<Uri>, title: String, docType: String, authority: String) -> Unit,
     onImportText: (title: String, body: String, docType: String, authority: String) -> Unit
 ) {
@@ -611,9 +766,9 @@ private fun ImportMaterialDialog(
     var authority by remember { mutableStateOf(AiConfig.SourceAuthority.LECTURER_OFFICIAL) }
     var noteBody by remember { mutableStateOf("") }
 
-    val pdfLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            onImportPdf(uri, title, docType, authority)
+    val multiDocLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            onImportDocuments(uris, docType, authority)
         }
     }
 
@@ -639,7 +794,7 @@ private fun ImportMaterialDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Document Title (Optional for PDFs)") },
+                    label = { Text("Document Title (Optional for files)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -668,14 +823,23 @@ private fun ImportMaterialDialog(
                 }
                 HorizontalDivider()
                 OutlinedButton(
-                    onClick = { pdfLauncher.launch(arrayOf("application/pdf")) },
+                    onClick = {
+                        multiDocLauncher.launch(
+                            arrayOf(
+                                "application/pdf",
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                "text/*"
+                            )
+                        )
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = 48.dp)
                 ) {
-                    Icon(Icons.Default.PictureAsPdf, contentDescription = null)
+                    Icon(Icons.Default.UploadFile, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Pick Lecturer PDF File")
+                    Text("Pick PDF, DOCX, PPTX or TXT")
                 }
                 OutlinedButton(
                     onClick = {
@@ -712,6 +876,120 @@ private fun ImportMaterialDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+private fun AddUnitMediaDialog(
+    unitCode: String,
+    onDismiss: () -> Unit,
+    onSaveMedia: (title: String, desc: String, type: String, externalUrl: String?, fileUri: Uri?) -> Unit
+) {
+    val context = LocalContext.current
+    var mediaType by remember { mutableStateOf("YouTube") }
+    var title by remember { mutableStateOf("") }
+    var desc by remember { mutableStateOf("") }
+    var externalUrl by remember { mutableStateOf("") }
+    var pickedUri by remember { mutableStateOf<Uri?>(null) }
+
+    val mediaFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) pickedUri = uri
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add $unitCode Media Lesson", color = MaterialTheme.colorScheme.primary) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(listOf("YouTube", "Video", "Audio")) { t ->
+                        FilterChip(
+                            selected = mediaType == t,
+                            onClick = {
+                                mediaType = t
+                                pickedUri = null
+                            },
+                            label = { Text(t) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Lesson Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = desc,
+                    onValueChange = { desc = it },
+                    label = { Text("Topic / Description (Optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (mediaType == "YouTube") {
+                    OutlinedTextField(
+                        value = externalUrl,
+                        onValueChange = { externalUrl = it },
+                        label = { Text("YouTube URL or Video ID") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = externalUrl,
+                        onValueChange = { externalUrl = it },
+                        label = { Text("Stream URL (Optional if choosing file)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val mime = if (mediaType == "Audio") arrayOf("audio/*") else arrayOf("video/*")
+                            mediaFileLauncher.launch(mime)
+                        },
+                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Icon(if (mediaType == "Audio") Icons.Default.Headset else Icons.Default.VideoLibrary, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (pickedUri != null) "File Selected ✓" else "Select Local $mediaType File")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (mediaType == "YouTube") {
+                        val parsed = YouTubeUrlParser.parse(externalUrl)
+                        if (!parsed.isValid) {
+                            Toast.makeText(context, "Enter a valid YouTube link or video ID.", Toast.LENGTH_SHORT).show()
+                            return@Button
+                        }
+                    } else if (pickedUri == null && externalUrl.isBlank()) {
+                        Toast.makeText(context, "Pick a local file or enter a stream URL.", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    onSaveMedia(
+                        title.ifBlank { "$unitCode $mediaType Lesson" },
+                        desc,
+                        mediaType,
+                        externalUrl.trim().takeIf { it.isNotBlank() },
+                        pickedUri
+                    )
+                }
+            ) {
+                Text("Save Media")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
 }

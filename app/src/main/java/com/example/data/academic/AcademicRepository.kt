@@ -26,6 +26,7 @@ class AcademicRepository(
     val activeProgramme: Flow<AcademicProgrammeEntity?> = hierarchyDao.getActiveProgramme()
     val currentSemester: Flow<SemesterEntity?> = hierarchyDao.getCurrentSemester()
     val allUnits: Flow<List<AcademicUnitEntity>> = hierarchyDao.getAllUnits()
+    val allTopics: Flow<List<UnitTopicEntity>> = hierarchyDao.getAllTopics()
     val allDocuments: Flow<List<StudyDocumentEntity>> = hierarchyDao.getAllDocuments()
     val allAssessments: Flow<List<AssessmentEntity>> = learningDao.getAllAssessments()
     val allAttempts: Flow<List<AssessmentAttemptEntity>> = learningDao.getAllAttempts()
@@ -221,6 +222,9 @@ class AcademicRepository(
         hierarchyDao.insertTopics(topics)
         recomputeUnitProgress(unitId)
     }
+
+    suspend fun findDuplicateDocument(unitId: Long, contentHash: String): StudyDocumentEntity? =
+        hierarchyDao.findDocumentByHashSync(unitId, contentHash)
 
     suspend fun saveStudyDocument(document: StudyDocumentEntity, pages: List<DocumentPageEntity> = emptyList()): Long {
         val now = System.currentTimeMillis()

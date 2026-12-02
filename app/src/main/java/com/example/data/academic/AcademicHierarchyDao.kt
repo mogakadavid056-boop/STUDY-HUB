@@ -100,6 +100,9 @@ interface AcademicHierarchyDao {
     @Query("SELECT * FROM unit_topics WHERE unitId = :unitId AND parentTopicId IS NULL ORDER BY sequenceOrder ASC, id ASC")
     fun getTopLevelTopicsForUnit(unitId: Long): Flow<List<UnitTopicEntity>>
 
+    @Query("SELECT * FROM unit_topics ORDER BY unitId ASC, sequenceOrder ASC, id ASC")
+    fun getAllTopics(): Flow<List<UnitTopicEntity>>
+
     @Query("SELECT * FROM unit_topics WHERE unitId = :unitId ORDER BY sequenceOrder ASC, id ASC")
     fun getAllTopicsForUnit(unitId: Long): Flow<List<UnitTopicEntity>>
 
@@ -130,6 +133,9 @@ interface AcademicHierarchyDao {
 
     @Query("SELECT * FROM study_documents WHERE legacyBookId = :bookId LIMIT 1")
     suspend fun getDocumentByLegacyBookIdSync(bookId: Int): StudyDocumentEntity?
+
+    @Query("SELECT * FROM study_documents WHERE unitId = :unitId AND contentHash = :hash LIMIT 1")
+    suspend fun findDocumentByHashSync(unitId: Long, hash: String): StudyDocumentEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertDocument(document: StudyDocumentEntity): Long

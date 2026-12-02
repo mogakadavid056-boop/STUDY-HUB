@@ -178,6 +178,8 @@ object GeminiClient {
             } else {
                 Result.success(text)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: retrofit2.HttpException) {
             val raw = try {
                 e.response()?.errorBody()?.string().orEmpty()
@@ -185,7 +187,12 @@ object GeminiClient {
                 ""
             }
             val parsed = OpenRouterClient.extractErrorMessage(raw)
-            Result.failure(IllegalStateException("Gemini HTTP ${e.code()}: $parsed"))
+            val msg = when (e.code()) {
+                401, 403 -> "Invalid or restricted Gemini API key (HTTP ${e.code()}). $parsed"
+                429 -> "Gemini rate limit reached (429). Retry shortly or switch model/mode. $parsed"
+                else -> "Gemini HTTP ${e.code()}: $parsed"
+            }
+            Result.failure(IllegalStateException(msg))
         } catch (e: Exception) {
             Result.failure(e)
         }

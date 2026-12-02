@@ -42,6 +42,7 @@ data class AcademicUserConfig(
     val totalYears: Int = AcademicDefaults.DEFAULT_TOTAL_YEARS,
     val dailyStudyTargetMinutes: Int = AcademicDefaults.DEFAULT_DAILY_TARGET_MINUTES,
     val aiProvider: String = AiConfig.Provider.AUTO,
+    val aiResponseMode: String = AiConfig.ResponseMode.BALANCED.name,
     val activeGeminiModel: String = AiConfig.DEFAULT_GEMINI_MODEL,
     val activeOpenRouterModel: String = AiConfig.DEFAULT_OPENROUTER_MODEL,
     val lecturerFirstModeEnabled: Boolean = true,
@@ -62,6 +63,7 @@ class AcademicConfigStore(private val context: Context) {
         val TOTAL_YEARS = intPreferencesKey("total_years")
         val DAILY_TARGET_MINUTES = intPreferencesKey("daily_target_minutes")
         val AI_PROVIDER = stringPreferencesKey("ai_provider")
+        val AI_RESPONSE_MODE = stringPreferencesKey("ai_response_mode")
         val ACTIVE_GEMINI_MODEL = stringPreferencesKey("active_gemini_model")
         val ACTIVE_OPENROUTER_MODEL = stringPreferencesKey("active_openrouter_model")
         val LECTURER_FIRST_MODE = booleanPreferencesKey("lecturer_first_mode")
@@ -82,6 +84,7 @@ class AcademicConfigStore(private val context: Context) {
             dailyStudyTargetMinutes = prefs[Keys.DAILY_TARGET_MINUTES]
                 ?: AcademicDefaults.DEFAULT_DAILY_TARGET_MINUTES,
             aiProvider = prefs[Keys.AI_PROVIDER] ?: AiConfig.Provider.AUTO,
+            aiResponseMode = prefs[Keys.AI_RESPONSE_MODE] ?: AiConfig.ResponseMode.BALANCED.name,
             activeGeminiModel = prefs[Keys.ACTIVE_GEMINI_MODEL] ?: AiConfig.DEFAULT_GEMINI_MODEL,
             activeOpenRouterModel = prefs[Keys.ACTIVE_OPENROUTER_MODEL] ?: AiConfig.DEFAULT_OPENROUTER_MODEL,
             lecturerFirstModeEnabled = prefs[Keys.LECTURER_FIRST_MODE] ?: true,
@@ -141,6 +144,12 @@ class AcademicConfigStore(private val context: Context) {
     suspend fun setAiProvider(provider: String) {
         context.academicDataStore.edit { prefs ->
             prefs[Keys.AI_PROVIDER] = provider.trim().ifBlank { AiConfig.Provider.AUTO }
+        }
+    }
+
+    suspend fun setAiResponseMode(mode: AiConfig.ResponseMode) {
+        context.academicDataStore.edit { prefs ->
+            prefs[Keys.AI_RESPONSE_MODE] = mode.name
         }
     }
 

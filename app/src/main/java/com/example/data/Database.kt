@@ -1,9 +1,12 @@
 package com.example.data
 
 import android.content.Context
+import android.database.DatabaseErrorHandler
+import android.database.sqlite.SQLiteDatabase
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.academic.AcademicHierarchyDao
 import com.example.data.academic.AcademicLearningDao
 import com.example.data.academic.AcademicProgrammeEntity
@@ -21,6 +24,7 @@ import com.example.data.academic.StudyDocumentEntity
 import com.example.data.academic.StudyGoalEntity
 import com.example.data.academic.StudySessionEntity
 import com.example.data.academic.UnitTopicEntity
+import com.example.data.diagnostics.CrashDiagnostics
 
 @Database(
     entities = [
@@ -45,7 +49,7 @@ import com.example.data.academic.UnitTopicEntity
         RevisionCardEntity::class,
         StudyGoalEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class StudyDatabase : RoomDatabase() {
@@ -54,17 +58,40 @@ abstract class StudyDatabase : RoomDatabase() {
     abstract fun academicLearningDao(): AcademicLearningDao
 
     companion object {
+        private const val DB_NAME = "study_hub_database"
+
         @Volatile
         private var INSTANCE: StudyDatabase? = null
 
         fun getDatabase(context: Context): StudyDatabase {
             return INSTANCE ?: synchronized(this) {
+                val appContext = context.applicationContext
                 val instance = Room.databaseBuilder(
-                    context.applicationContext,
+                    appContext,
                     StudyDatabase::class.java,
-                    "study_hub_database"
+                    DB_NAME
                 )
-                    .addMigrations(StudyDatabaseMigrations.MIGRATION_1_2)
+                    .addMigrations(
+                        StudyDatabaseMigrations.MIGRATION_1_2,
+                        StudyDatabaseMigrations.MIGRATION_2_3
+                    )
+                    .addCallback(object : Callback() {
+                        override fun onOpen(db: SupportSQLiteDatabase) {
+                            super.onOpen(db)
+                            try {
+                                val version = db.version
+                                CrashDiagnostics.record("DATABASE", "Opened StudyDatabase v$version safely")
+                            } catch (t: Throwable) {
+                                CrashDiagnostics.record(
+                                    "DATABASE",
+                                    "StudyDatabase open check flagged anomaly",
+                                    severity = "WARN",
+                                    throwable = t
+                                )
+                                CrashDiagnostics.backupDatabaseFile(appContext, DB_NAME)
+                            }
+                        }
+                    })
                     .build()
                 INSTANCE = instance
                 instance

@@ -361,4 +361,13 @@ object StudyDatabaseMigrations {
             db.execSQL("CREATE INDEX IF NOT EXISTS `index_study_goals_goalType` ON `study_goals` (`goalType`)")
         }
     }
+
+    val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE `study_documents` ADD COLUMN `contentHash` TEXT DEFAULT NULL")
+            db.execSQL("ALTER TABLE `study_documents` ADD COLUMN `importStatus` TEXT NOT NULL DEFAULT 'COMPLETED'")
+            db.execSQL("ALTER TABLE `study_documents` ADD COLUMN `importError` TEXT DEFAULT NULL")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_study_documents_contentHash` ON `study_documents` (`contentHash`)")
+        }
+    }
 }

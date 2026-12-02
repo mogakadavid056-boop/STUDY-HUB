@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -23,6 +25,28 @@ import com.example.ui.components.AuthorityBadge
 import com.example.ui.components.EmptyAcademicState
 import com.example.ui.viewmodel.TutorChatItem
 
+private data class TutorActionOption(
+    val key: String,
+    val label: String,
+    val defaultPrompt: String
+)
+
+private val TUTOR_ACTION_OPTIONS = listOf(
+    TutorActionOption("EXPLAIN", "Explain", "Explain the core concepts in my unit notes clearly."),
+    TutorActionOption("STEP_BY_STEP", "Step-by-Step", "Break this topic down step by step with definitions and examples."),
+    TutorActionOption("SUMMARIZE", "Summarize", "Summarize the most examinable points from my lecturer notes."),
+    TutorActionOption("REVISION_NOTES", "Revision Notes", "Create structured revision notes from the uploaded unit syllabus."),
+    TutorActionOption("GENERATE_CAT", "CAT Practice", "Generate realistic CAT questions with marking points from my notes."),
+    TutorActionOption("GENERATE_EXAM", "Exam Qs", "Generate university Section-B essay/structured exam questions with marking schemes."),
+    TutorActionOption("GENERATE_MCQS", "MCQs", "Create multiple-choice practice questions grounded in my lecturer notes."),
+    TutorActionOption("TEST_UNDERSTANDING", "Test Me", "Test my understanding of this unit with diagnostic questions."),
+    TutorActionOption("EXPLAIN_MISTAKES", "Fix Mistakes", "Highlight common student misconceptions and exam traps in this topic."),
+    TutorActionOption("GENERATE_FLASHCARDS", "Flashcards", "Create high-yield revision flashcards from this unit's notes."),
+    TutorActionOption("REVISION_TIMETABLE", "Timetable", "Create a focused 7-day revision timetable for this unit."),
+    TutorActionOption("WEAK_TOPICS", "Weak Topics", "Identify weak areas from my syllabus topics and build a remediation plan."),
+    TutorActionOption("EXAM_TIPS", "Exam Tips", "Share lecturer-style exam tips and marking scheme keywords for this unit.")
+)
+
 @Composable
 fun AiTutorScreen(
     units: List<AcademicUnitEntity>,
@@ -31,23 +55,31 @@ fun AiTutorScreen(
     isLoading: Boolean,
     hasApiKey: Boolean,
     activeAgentSummary: String,
+    responseMode: AiConfig.ResponseMode = AiConfig.ResponseMode.BALANCED,
+    onSetResponseMode: (AiConfig.ResponseMode) -> Unit = {},
     onSelectUnit: (Long?) -> Unit,
     onAskQuestion: (prompt: String, mode: String) -> Unit,
+    onCancelRequest: () -> Unit = {},
+    onSaveFlashcard: ((frontPrompt: String, backAnswer: String) -> Unit)? = null,
     onClearChat: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val context = LocalContext.current
     var draftPrompt by remember { mutableStateOf("") }
     var selectedMode by remember { mutableStateOf("EXPLAIN") }
 
     val selectedUnit = remember(units, selectedUnitId) {
         units.firstOrNull { it.id == selectedUnitId }
     }
+    val selectedOption = remember(selectedMode) {
+        TUTOR_ACTION_OPTIONS.firstOrNull { it.key == selectedMode } ?: TUTOR_ACTION_OPTIONS.first()
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -82,6 +114,27 @@ fun AiTutorScreen(
             }
         }
 
+        // Response Speed / Reasoning Mode Selector
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(AiConfig.ResponseMode.entries) { mode ->
+                FilterChip(
+                    selected = responseMode == mode,
+                    onClick = { onSetResponseMode(mode) },
+                    label = {
+                        Text(
+                            when (mode) {
+                                AiConfig.ResponseMode.FAST -> "Fast"
+                                AiConfig.ResponseMode.BALANCED -> "Balanced"
+                                AiConfig.ResponseMode.DEEP_REASONING -> "Deep Reasoning"
+                            },
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    },
+                    modifier = Modifier.testTag("ai_response_mode_${mode.name.lowercase()}")
+                )
+            }
+        }
+
         if (!hasApiKey) {
             AcademicCard(highlightBorder = true) {
                 Row(
@@ -107,7 +160,7 @@ fun AiTutorScreen(
                 FilterChip(
                     selected = selectedUnitId == null,
                     onClick = { onSelectUnit(null) },
-                    label = { Text("General BSc Geography") },
+                    label = { Text("General Geography") },
                     modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                 )
             }
@@ -121,21 +174,14 @@ fun AiTutorScreen(
             }
         }
 
-        // Tutoring mode chips
-        val tutorModes = remember {
-            listOf(
-                "EXPLAIN" to "Explain",
-                "EXAM_TIPS" to "Exam Angle",
-                "STEP_BY_STEP" to "Step-by-Step",
-                "SUMMARIZE" to "Summarize"
-            )
-        }
+        // All 13 Academic AI Study Actions
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(tutorModes, key = { it.first }) { (modeKey, label) ->
+            items(TUTOR_ACTION_OPTIONS, key = { it.key }) { opt ->
                 FilterChip(
-                    selected = selectedMode == modeKey,
-                    onClick = { selectedMode = modeKey },
-                    label = { Text(label, style = MaterialTheme.typography.labelMedium) }
+                    selected = selectedMode == opt.key,
+                    onClick = { selectedMode = opt.key },
+                    label = { Text(opt.label, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier.testTag("tutor_mode_${opt.key.lowercase()}")
                 )
             }
         }
@@ -146,14 +192,21 @@ fun AiTutorScreen(
                 EmptyAcademicState(
                     icon = Icons.Default.Psychology,
                     title = "Lecturer-First Geography Tutor",
-                    subtitle = "Ask questions about your unit syllabus, GIS/cartography formulas, geomorphology processes, fieldwork methods, or exam concepts. Answers separate lecturer notes from AI context."
+                    subtitle = "Choose a unit and study action above, type any question below, or tap Run ${selectedOption.label} for instant grounded assistance.",
+                    actionLabel = "Run ${selectedOption.label}",
+                    onAction = {
+                        if (!isLoading) {
+                            onAskQuestion(selectedOption.defaultPrompt, selectedOption.key)
+                        }
+                    }
                 )
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(messages) { msg ->
+                    items(messages.indices.toList(), key = { idx -> "${messages[idx].timestamp}_$idx" }) { idx ->
+                        val msg = messages[idx]
                         val isTutor = msg.sender == "Tutor"
                         Surface(
                             shape = RoundedCornerShape(14.dp),
@@ -174,23 +227,45 @@ fun AiTutorScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = if (isTutor) "AI Tutor" else "You",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    if (isTutor) {
-                                        AuthorityBadge(AiConfig.SourceAuthority.AI_SUPPLEMENTARY)
-                                    }
-                                    msg.unitCode?.let { code ->
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                         Text(
-                                            text = code,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            text = if (isTutor) "AI Tutor" else "You",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.primary
                                         )
+                                        if (isTutor) {
+                                            AuthorityBadge(AiConfig.SourceAuthority.AI_SUPPLEMENTARY)
+                                        }
+                                        msg.unitCode?.let { code ->
+                                            Text(
+                                                text = code,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    if (isTutor && selectedUnitId != null && onSaveFlashcard != null && !msg.isMissingKeyNotice) {
+                                        TextButton(
+                                            onClick = {
+                                                val prevStudentMsg = messages.take(idx)
+                                                    .lastOrNull { it.sender == "Student" }?.text
+                                                    ?: "Revision Point"
+                                                onSaveFlashcard(prevStudentMsg.take(180), msg.text.take(650))
+                                                Toast.makeText(context, "Saved to Revision Flashcards!", Toast.LENGTH_SHORT).show()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Icon(Icons.Default.Style, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Flashcard", style = MaterialTheme.typography.labelSmall)
+                                        }
                                     }
                                 }
                                 Text(
@@ -204,16 +279,30 @@ fun AiTutorScreen(
                     if (isLoading) {
                         item {
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.padding(8.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                                Text(
-                                    text = "Consulting unit materials & drafting response...",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    Text(
+                                        text = "Consulting unit materials...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onCancelRequest,
+                                    modifier = Modifier.testTag("ai_tutor_cancel_button")
+                                ) {
+                                    Text("Stop", color = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
                     }
@@ -232,24 +321,36 @@ fun AiTutorScreen(
             OutlinedTextField(
                 value = draftPrompt,
                 onValueChange = { draftPrompt = it },
-                placeholder = { Text("Ask a topic or exam question...") },
+                placeholder = { Text("Ask a topic, CAT prompt, or exam question...") },
                 maxLines = 3,
                 modifier = Modifier
                     .weight(1f)
                     .testTag("ai_tutor_prompt_input")
             )
-            FilledIconButton(
-                enabled = draftPrompt.isNotBlank() && !isLoading,
-                onClick = {
-                    val sent = draftPrompt
-                    draftPrompt = ""
-                    onAskQuestion(sent, selectedMode)
-                },
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("ai_tutor_send_button")
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send prompt")
+            if (isLoading) {
+                FilledIconButton(
+                    onClick = onCancelRequest,
+                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("ai_tutor_stop_button")
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = "Stop request")
+                }
+            } else {
+                FilledIconButton(
+                    enabled = draftPrompt.isNotBlank(),
+                    onClick = {
+                        val sent = draftPrompt
+                        draftPrompt = ""
+                        onAskQuestion(sent, selectedMode)
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("ai_tutor_send_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send prompt")
+                }
             }
         }
     }

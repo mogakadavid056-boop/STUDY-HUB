@@ -189,7 +189,8 @@ data class UnitTopicEntity(
         Index(value = ["unitId"]),
         Index(value = ["topicId"]),
         Index(value = ["documentType"]),
-        Index(value = ["legacyBookId"])
+        Index(value = ["legacyBookId"]),
+        Index(value = ["contentHash"])
     ]
 )
 data class StudyDocumentEntity(
@@ -212,7 +213,10 @@ data class StudyDocumentEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val syncStatus: String = "LOCAL",
-    val remoteId: String? = null
+    val remoteId: String? = null,
+    val contentHash: String? = null,
+    val importStatus: String = "COMPLETED", // PENDING, PROCESSING, COMPLETED, FAILED
+    val importError: String? = null
 )
 
 @Entity(

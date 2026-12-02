@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.GeminiClient
@@ -23,6 +24,7 @@ import com.example.data.SupabaseClient
 import com.example.data.ai.AiRouter
 import com.example.data.config.AcademicUserConfig
 import com.example.data.config.AiConfig
+import com.example.data.diagnostics.CrashDiagnostics
 import com.example.ui.components.AcademicCard
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -31,12 +33,15 @@ import kotlin.math.roundToInt
 fun ProfileSettingsScreen(
     config: AcademicUserConfig,
     credentialsRevision: Int = 0,
+    aiCacheHits: Int = AiRouter.cacheHitCount,
     onUpdateProfile: (name: String, regNo: String) -> Unit,
     onUpdateProgramme: (institution: String, code: String, name: String, shortName: String, years: Int) -> Unit,
     onOpenPeriodSelector: () -> Unit,
     onSetDailyTarget: (Int) -> Unit,
     onToggleTheme: () -> Unit,
     onSetAiProvider: (String) -> Unit,
+    onSetAiResponseMode: (AiConfig.ResponseMode) -> Unit = {},
+    onClearAiCache: () -> Unit = { AiRouter.clearCache() },
     onSetGeminiModel: (String) -> Unit,
     onSetOpenRouterModel: (String) -> Unit,
     onSaveCredentials: (geminiKey: String, openRouterKey: String, supaUrl: String, supaKey: String) -> Unit,
@@ -47,6 +52,8 @@ fun ProfileSettingsScreen(
     val scope = rememberCoroutineScope()
     var showProfileDialog by remember { mutableStateOf(false) }
     var showCredentialsDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsExpanded by remember { mutableStateOf(false) }
+    var diagnosticsRevision by remember { mutableIntStateOf(0) }
     var isTestingAi by remember { mutableStateOf(false) }
     var aiTestStatus by remember { mutableStateOf<String?>(null) }
     var sliderTarget by remember(config.dailyStudyTargetMinutes) {
@@ -56,16 +63,23 @@ fun ProfileSettingsScreen(
         mutableStateOf(config.activeOpenRouterModel)
     }
 
+    val activeResponseMode = remember(config.aiResponseMode) {
+        AiConfig.ResponseMode.fromName(config.aiResponseMode)
+    }
     val activeAgentSummary = remember(
         config.aiProvider,
         config.activeOpenRouterModel,
         config.activeGeminiModel,
+        config.aiResponseMode,
         credentialsRevision
     ) {
         AiRouter.activeAgentSummary()
     }
     val hasOpenRouterKey = remember(credentialsRevision) { OpenRouterClient.hasConfiguredApiKey() }
     val hasGeminiKey = remember(credentialsRevision) { GeminiClient.hasConfiguredDirectKey() }
+    val diagnosticsText = remember(diagnosticsRevision, showDiagnosticsExpanded) {
+        CrashDiagnostics.formatSummaryReport(limit = 20)
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -204,6 +218,37 @@ fun ProfileSettingsScreen(
                         }
                     }
 
+                    Text("Response Speed & Depth", style = MaterialTheme.typography.titleSmall)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(AiConfig.ResponseMode.entries, key = { it.name }) { mode ->
+                            FilterChip(
+                                selected = activeResponseMode == mode,
+                                onClick = { onSetAiResponseMode(mode) },
+                                label = { Text(mode.label) },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("profile_response_mode_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "AI Response Cache Hits: $aiCacheHits",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        TextButton(onClick = {
+                            onClearAiCache()
+                            Toast.makeText(context, "AI response cache cleared", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Text("Clear Cache")
+                        }
+                    }
+
                     HorizontalDivider()
 
                     Text("OpenRouter Model", style = MaterialTheme.typography.titleSmall)
@@ -332,6 +377,54 @@ fun ProfileSettingsScreen(
                         Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Sync to Supabase")
+                    }
+                }
+            }
+        }
+
+        // System Diagnostics Log Card
+        item {
+            AcademicCard(onClick = { showDiagnosticsExpanded = !showDiagnosticsExpanded }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "System Diagnostics & Recovery Log",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Text(
+                                text = "Inspect database backups, import errors, AI routing, and media playback events.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = if (showDiagnosticsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = "Toggle diagnostics"
+                        )
+                    }
+                    if (showDiagnosticsExpanded) {
+                        HorizontalDivider()
+                        Text(
+                            text = diagnosticsText,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { diagnosticsRevision++ }) {
+                                Text("Refresh")
+                            }
+                            TextButton(onClick = {
+                                CrashDiagnostics.clear()
+                                diagnosticsRevision++
+                            }) {
+                                Text("Clear Log")
+                            }
+                        }
                     }
                 }
             }

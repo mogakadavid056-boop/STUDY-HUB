@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.Book
 import com.example.data.GeminiClient
+import com.example.data.MediaProgress
 import com.example.data.MediaResource
 import com.example.data.OpenRouterClient
 import com.example.data.StudyRepository
@@ -18,13 +19,26 @@ import com.example.data.ai.AiRouter
 import com.example.data.config.AcademicConfigStore
 import com.example.data.config.AcademicUserConfig
 import com.example.data.config.AiConfig
+import com.example.data.diagnostics.CrashDiagnostics
 import com.example.data.documents.DocumentImportManager
+import com.example.data.documents.DocumentImportOutcome
+import com.example.data.revision.RevisionPlanner
 import com.example.data.revision.Sm2SpacedRepetition
+import com.example.data.revision.TodayRevisionTask
 import com.example.data.syllabus.CourseOutlineParser
+import com.example.media.YouTubeUrlParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Calendar
+import java.util.UUID
 
 data class TutorChatItem(
     val sender: String, // "Student" or "Tutor"
@@ -38,6 +52,27 @@ data class StudyStreakSummary(
     val streakDays: Int = 0,
     val todayMinutes: Int = 0,
     val weeklyMinutes: Int = 0
+)
+
+enum class ImportJobStatus {
+    PENDING,
+    PROCESSING,
+    COMPLETED,
+    DUPLICATE,
+    FAILED
+}
+
+data class DocumentImportJobState(
+    val jobId: String = UUID.randomUUID().toString(),
+    val unitId: Long,
+    val fileName: String,
+    val docType: String,
+    val authority: String,
+    val lecturer: String,
+    val sourceUri: Uri?,
+    val status: ImportJobStatus = ImportJobStatus.PENDING,
+    val errorMessage: String? = null,
+    val savedDocumentId: Long? = null
 )
 
 class AcademicViewModel(
@@ -106,6 +141,16 @@ class AcademicViewModel(
     val allLegacyBooks: StateFlow<List<Book>> = academicRepository.allLegacyBooks
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val allMediaResources: StateFlow<List<MediaResource>> = legacyRepository.getAllResources()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allMediaProgress: StateFlow<List<MediaProgress>> = legacyRepository.getAllProgress()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val mediaProgressMap: StateFlow<Map<Int, MediaProgress>> = allMediaProgress
+        .map { list -> list.associateBy { it.resourceId } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     val streakSummary: StateFlow<StudyStreakSummary> = allStudySessions
         .map { sessions -> computeStreakSummary(sessions) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StudyStreakSummary())
@@ -139,6 +184,40 @@ class AcademicViewModel(
         .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else academicRepository.getResourcesForUnit(id) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val allTopics: StateFlow<List<UnitTopicEntity>> = academicRepository.allTopics
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Automatic Daily Revision Plan derived cleanly from real weak areas, due cards, docs & media
+    val todayRevisionPlan: StateFlow<List<TodayRevisionTask>> = combine(
+        currentSemesterUnits,
+        allTopics,
+        dueRevisionCards,
+        allDocuments,
+        allMediaResources,
+        allMediaProgress
+    ) { arr ->
+        @Suppress("UNCHECKED_CAST")
+        val units = arr[0] as List<AcademicUnitEntity>
+        @Suppress("UNCHECKED_CAST")
+        val topics = arr[1] as List<UnitTopicEntity>
+        @Suppress("UNCHECKED_CAST")
+        val due = arr[2] as List<RevisionCardEntity>
+        @Suppress("UNCHECKED_CAST")
+        val docs = arr[3] as List<StudyDocumentEntity>
+        @Suppress("UNCHECKED_CAST")
+        val media = arr[4] as List<MediaResource>
+        @Suppress("UNCHECKED_CAST")
+        val mediaProg = arr[5] as List<MediaProgress>
+        RevisionPlanner.buildDailyPlan(
+            units = units,
+            topics = topics,
+            dueCards = due,
+            documents = docs,
+            mediaResources = media,
+            mediaProgress = mediaProg
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     // --- Selected Document Reader ---
     private val _selectedDocumentId = MutableStateFlow<Long?>(null)
     val selectedDocumentId: StateFlow<Long?> = _selectedDocumentId.asStateFlow()
@@ -153,9 +232,12 @@ class AcademicViewModel(
         .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else academicRepository.getPagesForDocument(id) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // --- Document Import & OCR Status ---
+    // --- Document Import & Batch Queue Status ---
     private val _isImportingDocument = MutableStateFlow(false)
     val isImportingDocument: StateFlow<Boolean> = _isImportingDocument.asStateFlow()
+
+    private val _importJobs = MutableStateFlow<List<DocumentImportJobState>>(emptyList())
+    val importJobs: StateFlow<List<DocumentImportJobState>> = _importJobs.asStateFlow()
 
     private val _isPageOcrRunning = MutableStateFlow(false)
     val isPageOcrRunning: StateFlow<Boolean> = _isPageOcrRunning.asStateFlow()
@@ -166,7 +248,7 @@ class AcademicViewModel(
     private val _isPageAiLoading = MutableStateFlow(false)
     val isPageAiLoading: StateFlow<Boolean> = _isPageAiLoading.asStateFlow()
 
-    // --- Grounded AI Tutor ---
+    // --- Grounded AI Tutor (with cancellation support) ---
     private val _tutorUnitId = MutableStateFlow<Long?>(null)
     val tutorUnitId: StateFlow<Long?> = _tutorUnitId.asStateFlow()
 
@@ -175,6 +257,9 @@ class AcademicViewModel(
 
     private val _isTutorLoading = MutableStateFlow(false)
     val isTutorLoading: StateFlow<Boolean> = _isTutorLoading.asStateFlow()
+
+    private var activeTutorJob: Job? = null
+    private var activePageAiJob: Job? = null
 
     // --- Practice / Assessment Simulator ---
     private val _selectedAssessment = MutableStateFlow<AssessmentEntity?>(null)
@@ -194,11 +279,14 @@ class AcademicViewModel(
     private val _assessmentError = MutableStateFlow<String?>(null)
     val assessmentError: StateFlow<String?> = _assessmentError.asStateFlow()
 
-    // --- Search ---
+    // --- Debounced Library Search ---
     val librarySearchQuery = MutableStateFlow("")
 
-    @OptIn(ExperimentalCoroutinesApi::class)
+    @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
     val searchedDocuments: StateFlow<List<StudyDocumentEntity>> = librarySearchQuery
+        .map { it.trim() }
+        .debounce(300)
+        .distinctUntilChanged()
         .flatMapLatest { q ->
             if (q.isBlank()) academicRepository.allDocuments else academicRepository.searchDocuments(q)
         }
@@ -254,8 +342,10 @@ class AcademicViewModel(
     }
 
     fun selectDocument(documentId: Long?) {
+        activePageAiJob?.cancel()
         _selectedDocumentId.value = documentId
         _pageAiExplanation.value = null
+        _isPageAiLoading.value = false
     }
 
     fun setActiveYearAndSemester(yearNumber: Int, semesterNumber: Int) {
@@ -285,11 +375,7 @@ class AcademicViewModel(
     ) {
         viewModelScope.launch {
             configStore.updateProgrammeIdentity(institution, code, name, shortName, totalYears)
-            activeProgramme.value?.let { prog ->
-                academicRepository.ensureInitialAcademicStructure()
-                // Refresh programme entity fields if changed
-                // Note: programme entity stays synced on reload
-            }
+            academicRepository.ensureInitialAcademicStructure()
         }
     }
 
@@ -304,6 +390,13 @@ class AcademicViewModel(
         AiRouter.preferredProvider = normalized
         viewModelScope.launch {
             configStore.setAiProvider(normalized)
+        }
+    }
+
+    fun setAiResponseMode(mode: AiConfig.ResponseMode) {
+        AiRouter.activeResponseMode = mode
+        viewModelScope.launch {
+            configStore.setAiResponseMode(mode)
         }
     }
 
@@ -432,7 +525,147 @@ class AcademicViewModel(
         viewModelScope.launch { academicRepository.deleteTopic(topic) }
     }
 
-    // --- Document Import & Page Reader ---
+    // --- Centralized Multi-Format Document Import & Status Tracking ---
+
+    fun importDocumentsBatch(
+        context: Context,
+        unitId: Long,
+        uris: List<Uri>,
+        documentType: String,
+        sourceAuthority: String,
+        lecturerOrAuthor: String
+    ) {
+        if (uris.isEmpty()) return
+        val newJobs = uris.map { uri ->
+            DocumentImportJobState(
+                unitId = unitId,
+                fileName = DocumentImportManager.resolveDisplayName(context, uri),
+                docType = documentType,
+                authority = sourceAuthority,
+                lecturer = lecturerOrAuthor,
+                sourceUri = uri,
+                status = ImportJobStatus.PENDING
+            )
+        }
+        _importJobs.update { (newJobs + it).take(20) }
+        viewModelScope.launch {
+            _isImportingDocument.value = true
+            try {
+                for (job in newJobs) {
+                    processImportJob(context, job, customTitle = "")
+                }
+            } finally {
+                _isImportingDocument.value = false
+            }
+        }
+    }
+
+    fun retryImportJob(context: Context, jobId: String) {
+        val job = _importJobs.value.firstOrNull { it.jobId == jobId } ?: return
+        viewModelScope.launch {
+            _isImportingDocument.value = true
+            try {
+                processImportJob(context, job, customTitle = "")
+            } finally {
+                _isImportingDocument.value = false
+            }
+        }
+    }
+
+    fun clearCompletedImportJobs() {
+        _importJobs.update { list ->
+            list.filter { it.status == ImportJobStatus.PENDING || it.status == ImportJobStatus.PROCESSING }
+        }
+    }
+
+    private suspend fun processImportJob(
+        context: Context,
+        job: DocumentImportJobState,
+        customTitle: String
+    ): Long? {
+        val uri = job.sourceUri ?: return null
+        updateJobStatus(job.jobId, ImportJobStatus.PROCESSING)
+        return when (
+            val outcome = DocumentImportManager.importAnyDocumentUri(
+                context = context,
+                unitId = job.unitId,
+                topicId = null,
+                uri = uri,
+                title = customTitle,
+                documentType = job.docType,
+                sourceAuthority = job.authority,
+                lecturerOrAuthor = job.lecturer
+            )
+        ) {
+            is DocumentImportOutcome.Success -> {
+                val hash = outcome.bundle.document.contentHash
+                val duplicate = hash?.let { academicRepository.findDuplicateDocument(job.unitId, it) }
+                if (duplicate != null) {
+                    updateJobStatus(
+                        job.jobId,
+                        ImportJobStatus.DUPLICATE,
+                        errorMessage = "Matches existing '${duplicate.title}'",
+                        savedDocId = duplicate.id
+                    )
+                    duplicate.id
+                } else {
+                    val savedId = academicRepository.saveStudyDocument(outcome.bundle.document, outcome.bundle.pages)
+                    updateJobStatus(job.jobId, ImportJobStatus.COMPLETED, savedDocId = savedId)
+                    savedId
+                }
+            }
+            is DocumentImportOutcome.Failed -> {
+                updateJobStatus(job.jobId, ImportJobStatus.FAILED, errorMessage = outcome.reason)
+                null
+            }
+        }
+    }
+
+    private fun updateJobStatus(
+        jobId: String,
+        status: ImportJobStatus,
+        errorMessage: String? = null,
+        savedDocId: Long? = null
+    ) {
+        _importJobs.update { list ->
+            list.map { item ->
+                if (item.jobId == jobId) {
+                    item.copy(status = status, errorMessage = errorMessage, savedDocumentId = savedDocId)
+                } else item
+            }
+        }
+    }
+
+    fun importAnyFileForUnit(
+        context: Context,
+        unitId: Long,
+        uri: Uri,
+        title: String,
+        documentType: String,
+        sourceAuthority: String,
+        lecturerOrAuthor: String,
+        onComplete: (Long?) -> Unit = {}
+    ) {
+        val job = DocumentImportJobState(
+            unitId = unitId,
+            fileName = DocumentImportManager.resolveDisplayName(context, uri),
+            docType = documentType,
+            authority = sourceAuthority,
+            lecturer = lecturerOrAuthor,
+            sourceUri = uri,
+            status = ImportJobStatus.PENDING
+        )
+        _importJobs.update { (listOf(job) + it).take(20) }
+        viewModelScope.launch {
+            _isImportingDocument.value = true
+            try {
+                val savedId = processImportJob(context, job, customTitle = title)
+                onComplete(savedId)
+            } finally {
+                _isImportingDocument.value = false
+            }
+        }
+    }
 
     fun importPdfForUnit(
         context: Context,
@@ -443,24 +676,7 @@ class AcademicViewModel(
         sourceAuthority: String,
         lecturerOrAuthor: String,
         onComplete: (Long?) -> Unit = {}
-    ) {
-        viewModelScope.launch {
-            _isImportingDocument.value = true
-            val bundle = DocumentImportManager.importPdfDocument(
-                context = context,
-                unitId = unitId,
-                topicId = null,
-                uri = uri,
-                title = title,
-                documentType = documentType,
-                sourceAuthority = sourceAuthority,
-                lecturerOrAuthor = lecturerOrAuthor
-            )
-            val savedId = bundle?.let { academicRepository.saveStudyDocument(it.document, it.pages) }
-            _isImportingDocument.value = false
-            onComplete(savedId)
-        }
-    }
+    ) = importAnyFileForUnit(context, unitId, uri, title, documentType, sourceAuthority, lecturerOrAuthor, onComplete)
 
     fun importScannedPagesForUnit(
         context: Context,
@@ -474,19 +690,22 @@ class AcademicViewModel(
     ) {
         viewModelScope.launch {
             _isImportingDocument.value = true
-            val bundle = DocumentImportManager.importScannedImagePages(
-                context = context,
-                unitId = unitId,
-                topicId = null,
-                uris = uris,
-                title = title,
-                documentType = documentType,
-                sourceAuthority = sourceAuthority,
-                lecturerOrAuthor = lecturerOrAuthor
-            )
-            val savedId = bundle?.let { academicRepository.saveStudyDocument(it.document, it.pages) }
-            _isImportingDocument.value = false
-            onComplete(savedId)
+            try {
+                val bundle = DocumentImportManager.importScannedImagePages(
+                    context = context,
+                    unitId = unitId,
+                    topicId = null,
+                    uris = uris,
+                    title = title,
+                    documentType = documentType,
+                    sourceAuthority = sourceAuthority,
+                    lecturerOrAuthor = lecturerOrAuthor
+                )
+                val savedId = bundle?.let { academicRepository.saveStudyDocument(it.document, it.pages) }
+                onComplete(savedId)
+            } finally {
+                _isImportingDocument.value = false
+            }
         }
     }
 
@@ -513,6 +732,90 @@ class AcademicViewModel(
         }
     }
 
+    // --- Direct Unit Multimedia (YouTube, Video, Audio) ---
+
+    fun addUnitMediaResource(
+        context: Context,
+        unitId: Long,
+        title: String,
+        description: String,
+        type: String,
+        externalUrl: String? = null,
+        fileUri: Uri? = null,
+        topicId: Long? = null
+    ) {
+        viewModelScope.launch {
+            val savedPath = if (fileUri != null) {
+                copyMediaFileInternal(context, fileUri, type)
+            } else null
+
+            val parsedYt = if (type == "YouTube") YouTubeUrlParser.parse(externalUrl) else null
+            val unit = allUnits.value.firstOrNull { it.id == unitId }
+            val resource = MediaResource(
+                title = title.trim().ifBlank { "$type Lesson" },
+                description = description.trim(),
+                bookId = unit?.legacyBookId ?: 0,
+                type = type,
+                fileUrl = savedPath,
+                externalUrl = externalUrl?.trim()?.takeIf { it.isNotBlank() },
+                youtubeVideoId = parsedYt?.videoId,
+                unitId = unitId,
+                topicId = topicId
+            )
+            legacyRepository.insertResource(resource)
+        }
+    }
+
+    private suspend fun copyMediaFileInternal(context: Context, uri: Uri, type: String): String? =
+        withContext(Dispatchers.IO) {
+            try {
+                val ext = when (type) {
+                    "Audio" -> "m4a"
+                    "Video" -> "mp4"
+                    else -> "bin"
+                }
+                val dir = File(context.filesDir, "unit_media").apply { mkdirs() }
+                val target = File(dir, "media_${UUID.randomUUID()}.$ext")
+                context.contentResolver.openInputStream(uri)?.use { src ->
+                    FileOutputStream(target).use { dst -> src.copyTo(dst) }
+                } ?: return@withContext null
+                target.absolutePath
+            } catch (e: Exception) {
+                CrashDiagnostics.record("MEDIA_PLAYER", "Failed copying unit media file", severity = "WARN", throwable = e)
+                null
+            }
+        }
+
+    fun updateUnitMediaProgress(resourceId: Int, progressPercentage: Int, positionSeconds: Int) {
+        viewModelScope.launch {
+            val pct = progressPercentage.coerceIn(0, 100)
+            val existing = legacyRepository.getProgressForResource(resourceId)
+            val isCompletedNow = pct >= 90
+            val updated = if (existing != null) {
+                existing.copy(
+                    progressPercentage = pct,
+                    lastPositionSeconds = positionSeconds.coerceAtLeast(0),
+                    isCompleted = existing.isCompleted || isCompletedNow,
+                    lastAccessedAt = System.currentTimeMillis()
+                )
+            } else {
+                MediaProgress(
+                    resourceId = resourceId,
+                    progressPercentage = pct,
+                    lastPositionSeconds = positionSeconds.coerceAtLeast(0),
+                    isCompleted = isCompletedNow
+                )
+            }
+            legacyRepository.insertProgress(updated)
+        }
+    }
+
+    fun deleteUnitMediaResource(resource: MediaResource) {
+        viewModelScope.launch {
+            legacyRepository.deleteResource(resource)
+        }
+    }
+
     fun updateDocumentLastPage(doc: StudyDocumentEntity, pageNumber: Int) {
         viewModelScope.launch {
             academicRepository.saveStudyDocument(doc.copy(lastOpenedPage = pageNumber))
@@ -531,20 +834,23 @@ class AcademicViewModel(
         if (_isPageOcrRunning.value) return
         viewModelScope.launch {
             _isPageOcrRunning.value = true
-            val text = GeminiClient.performOcr(path)
-            if (!text.startsWith("[")) {
-                academicRepository.updateDocumentPage(page.copy(extractedText = text, ocrConfidence = 0.9f))
-                selectedDocument.value?.let { doc ->
-                    val combined = selectedDocumentPages.value
-                        .map { if (it.id == page.id) text else it.extractedText.orEmpty() }
-                        .filter { it.isNotBlank() }
-                        .joinToString("\n\n")
-                    academicRepository.saveStudyDocument(
-                        doc.copy(extractedFullText = combined.ifBlank { null }, ocrStatus = "COMPLETED")
-                    )
+            try {
+                val text = AiRouter.performOcr(path)
+                if (!text.startsWith("[")) {
+                    academicRepository.updateDocumentPage(page.copy(extractedText = text, ocrConfidence = 0.9f))
+                    selectedDocument.value?.let { doc ->
+                        val combined = selectedDocumentPages.value
+                            .map { if (it.id == page.id) text else it.extractedText.orEmpty() }
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n\n")
+                        academicRepository.saveStudyDocument(
+                            doc.copy(extractedFullText = combined.ifBlank { null }, ocrStatus = "COMPLETED")
+                        )
+                    }
                 }
+            } finally {
+                _isPageOcrRunning.value = false
             }
-            _isPageOcrRunning.value = false
         }
     }
 
@@ -585,86 +891,165 @@ class AcademicViewModel(
     }
 
     fun explainDocumentPageWithAi(page: DocumentPageEntity, unit: AcademicUnitEntity?) {
-        if (_isPageAiLoading.value) return
-        viewModelScope.launch {
+        activePageAiJob?.cancel()
+        activePageAiJob = viewModelScope.launch {
             _isPageAiLoading.value = true
             _pageAiExplanation.value = null
-            var sourceText = page.extractedText.orEmpty()
-            if (sourceText.isBlank() && !page.imagePath.isNullOrBlank()) {
-                val ocr = GeminiClient.performOcr(page.imagePath)
-                if (!ocr.startsWith("[")) {
-                    sourceText = ocr
-                    academicRepository.updateDocumentPage(page.copy(extractedText = ocr))
+            try {
+                var sourceText = page.extractedText.orEmpty()
+                if (sourceText.isBlank() && !page.imagePath.isNullOrBlank()) {
+                    val ocr = AiRouter.performOcr(page.imagePath)
+                    if (!ocr.startsWith("[")) {
+                        sourceText = ocr
+                        academicRepository.updateDocumentPage(page.copy(extractedText = ocr))
+                    }
                 }
+                val result = AcademicAiService.askGroundedTutor(
+                    studentPrompt = "Explain Page ${page.pageNumber} clearly for exam revision, defining key terms and summarizing takeaways.",
+                    unit = unit,
+                    topics = unit?.let { selectedUnitTopics.value } ?: emptyList(),
+                    documents = unit?.let { selectedUnitDocuments.value } ?: emptyList(),
+                    focusedDocumentText = sourceText.ifBlank { page.personalNotes },
+                    mode = "EXPLAIN"
+                )
+                _pageAiExplanation.value = when (result) {
+                    is AiOperationResult.Success -> result.value
+                    AiOperationResult.MissingApiKey ->
+                        "No AI key is configured. Add OPENROUTER_API_KEY or GEMINI_API_KEY in AI Studio Secrets or Profile > API & Cloud."
+                    is AiOperationResult.Error -> "Could not explain this page: ${result.message}"
+                }
+            } catch (_: CancellationException) {
+                // Request cleanly cancelled when user navigated away
+            } finally {
+                _isPageAiLoading.value = false
             }
-            val result = AcademicAiService.askGroundedTutor(
-                studentPrompt = "Explain Page ${page.pageNumber} clearly for exam revision, defining key geographical/academic terms and summarizing takeaways.",
-                unit = unit,
-                topics = unit?.let { selectedUnitTopics.value } ?: emptyList(),
-                documents = unit?.let { selectedUnitDocuments.value } ?: emptyList(),
-                focusedDocumentText = sourceText.ifBlank { page.personalNotes },
-                mode = "EXPLAIN"
-            )
-            _pageAiExplanation.value = when (result) {
-                is AiOperationResult.Success -> result.value
-                AiOperationResult.MissingApiKey ->
-                    "No AI key is configured. Add OPENROUTER_API_KEY or GEMINI_API_KEY in AI Studio Secrets or Profile > API & Cloud."
-                is AiOperationResult.Error -> "Could not explain this page: ${result.message}"
-            }
-            _isPageAiLoading.value = false
         }
     }
 
-    // --- Grounded AI Tutor Tab ---
+    // --- Grounded AI Tutor Tab (13 Study Actions + Cancellation) ---
 
     fun selectTutorUnit(unitId: Long?) {
+        if (_tutorUnitId.value != unitId && _isTutorLoading.value) {
+            cancelTutorRequest()
+        }
         _tutorUnitId.value = unitId
     }
 
+    fun cancelTutorRequest() {
+        activeTutorJob?.cancel()
+        activeTutorJob = null
+        _isTutorLoading.value = false
+    }
+
     fun askTutor(questionText: String, mode: String = "EXPLAIN") {
-        if (questionText.isBlank() || _isTutorLoading.value) return
+        val cleanPrompt = questionText.trim()
+        if (cleanPrompt.isBlank()) return
+        activeTutorJob?.cancel()
+
         val activeUnit = allUnits.value.firstOrNull { it.id == _tutorUnitId.value }
         _tutorMessages.update {
-            it + TutorChatItem(sender = "Student", text = questionText.trim(), unitCode = activeUnit?.unitCode)
+            it + TutorChatItem(sender = "Student", text = cleanPrompt, unitCode = activeUnit?.unitCode)
         }
         _isTutorLoading.value = true
-        viewModelScope.launch {
-            val topics = if (activeUnit != null) {
-                academicRepository.getAllTopicsForUnit(activeUnit.id).first()
-            } else emptyList()
-            val docs = if (activeUnit != null) {
-                academicRepository.getDocumentsForUnit(activeUnit.id).first()
-            } else emptyList()
 
-            val res = AcademicAiService.askGroundedTutor(
-                studentPrompt = questionText.trim(),
-                unit = activeUnit,
-                topics = topics,
-                documents = docs,
-                mode = mode
-            )
-            val replyItem = when (res) {
-                is AiOperationResult.Success -> TutorChatItem(
-                    sender = "Tutor",
-                    text = res.value,
-                    unitCode = activeUnit?.unitCode
+        activeTutorJob = viewModelScope.launch {
+            try {
+                val topics = if (activeUnit != null) {
+                    academicRepository.getAllTopicsForUnit(activeUnit.id).first()
+                } else emptyList()
+                val docs = if (activeUnit != null) {
+                    academicRepository.getDocumentsForUnit(activeUnit.id).first()
+                } else emptyList()
+                val pagesByDocId = docs.take(5).associate { doc ->
+                    doc.id to academicRepository.getPagesForDocument(doc.id).first()
+                }
+
+                if (mode == "GENERATE_FLASHCARDS") {
+                    val fcResult = AcademicAiService.generateFlashcards(
+                        unit = activeUnit,
+                        topics = topics,
+                        documents = docs,
+                        focusPrompt = cleanPrompt,
+                        count = 5,
+                        pagesByDocId = pagesByDocId
+                    )
+                    val reply = when (fcResult) {
+                        is AiOperationResult.Success -> {
+                            val targetUnitId = activeUnit?.id
+                            if (targetUnitId != null) {
+                                fcResult.value.forEach { card ->
+                                    academicRepository.saveRevisionCard(
+                                        RevisionCardEntity(
+                                            unitId = targetUnitId,
+                                            frontPrompt = card.frontPrompt,
+                                            backAnswer = card.backAnswer,
+                                            cardType = "AI_FLASHCARD",
+                                            sourceAuthority = if (card.sourceCitation.isNotBlank()) AiConfig.SourceAuthority.LECTURER_OFFICIAL else AiConfig.SourceAuthority.AI_SUPPLEMENTARY
+                                        )
+                                    )
+                                }
+                            }
+                            val bullets = fcResult.value.mapIndexed { idx, c ->
+                                "${idx + 1}. **${c.frontPrompt}**\n   Answer: ${c.backAnswer}"
+                            }.joinToString("\n\n")
+                            TutorChatItem(
+                                sender = "Tutor",
+                                text = "Generated ${fcResult.value.size} revision flashcards" +
+                                    (if (targetUnitId != null) " and saved them to your SM-2 Revision Hub:\n\n" else ":\n\n") +
+                                    bullets,
+                                unitCode = activeUnit?.unitCode
+                            )
+                        }
+                        AiOperationResult.MissingApiKey -> TutorChatItem(
+                            sender = "Tutor",
+                            text = "No AI key is active. Add OPENROUTER_API_KEY or GEMINI_API_KEY in AI Studio Secrets or Profile > API & Cloud.",
+                            isMissingKeyNotice = true
+                        )
+                        is AiOperationResult.Error -> TutorChatItem(
+                            sender = "Tutor",
+                            text = "Flashcard error: ${fcResult.message}"
+                        )
+                    }
+                    _tutorMessages.update { it + reply }
+                    return@launch
+                }
+
+                val res = AcademicAiService.askGroundedTutor(
+                    studentPrompt = cleanPrompt,
+                    unit = activeUnit,
+                    topics = topics,
+                    documents = docs,
+                    mode = mode,
+                    pagesByDocId = pagesByDocId
                 )
-                AiOperationResult.MissingApiKey -> TutorChatItem(
-                    sender = "Tutor",
-                    text = "No AI key is active. Add OPENROUTER_API_KEY or GEMINI_API_KEY in AI Studio Secrets or Profile > API & Cloud to activate grounded tutoring.",
-                    isMissingKeyNotice = true
-                )
-                is AiOperationResult.Error -> TutorChatItem(
-                    sender = "Tutor",
-                    text = "Tutor error: ${res.message}"
-                )
+                val replyItem = when (res) {
+                    is AiOperationResult.Success -> TutorChatItem(
+                        sender = "Tutor",
+                        text = res.value,
+                        unitCode = activeUnit?.unitCode
+                    )
+                    AiOperationResult.MissingApiKey -> TutorChatItem(
+                        sender = "Tutor",
+                        text = "No AI key is active. Add OPENROUTER_API_KEY or GEMINI_API_KEY in AI Studio Secrets or Profile > API & Cloud to activate grounded tutoring.",
+                        isMissingKeyNotice = true
+                    )
+                    is AiOperationResult.Error -> TutorChatItem(
+                        sender = "Tutor",
+                        text = "Tutor error: ${res.message}"
+                    )
+                }
+                _tutorMessages.update { it + replyItem }
+            } catch (_: CancellationException) {
+                // Request cleanly cancelled by user
+            } finally {
+                _isTutorLoading.value = false
+                activeTutorJob = null
             }
-            _tutorMessages.update { it + replyItem }
-            _isTutorLoading.value = false
         }
     }
 
     fun clearTutorChat() {
+        cancelTutorRequest()
         _tutorMessages.value = emptyList()
     }
 
@@ -686,46 +1071,49 @@ class AcademicViewModel(
         _isGeneratingAssessment.value = true
         _assessmentError.value = null
         viewModelScope.launch {
-            val topics = academicRepository.getAllTopicsForUnit(unit.id).first()
-            val docs = academicRepository.getDocumentsForUnit(unit.id).first()
-            val res = AcademicAiService.generateAssessmentQuestions(
-                unit = unit,
-                topics = topics,
-                documents = docs,
-                assessmentKind = assessmentKind,
-                questionCount = questionCount,
-                difficulty = difficulty
-            )
-            when (res) {
-                is AiOperationResult.Success -> {
-                    val totalMarks = res.value.sumOf { it.maxMarks }.coerceAtLeast(1)
-                    val label = when (assessmentKind) {
-                        "CAT_SIMULATION" -> "CAT Simulation"
-                        "MOCK_EXAM" -> "Mock Examination"
-                        "PRACTICAL_EXERCISE" -> "Practical Drill"
-                        else -> "Topic Quiz"
+            try {
+                val topics = academicRepository.getAllTopicsForUnit(unit.id).first()
+                val docs = academicRepository.getDocumentsForUnit(unit.id).first()
+                val res = AcademicAiService.generateAssessmentQuestions(
+                    unit = unit,
+                    topics = topics,
+                    documents = docs,
+                    assessmentKind = assessmentKind,
+                    questionCount = questionCount,
+                    difficulty = difficulty
+                )
+                when (res) {
+                    is AiOperationResult.Success -> {
+                        val totalMarks = res.value.sumOf { it.maxMarks }.coerceAtLeast(1)
+                        val label = when (assessmentKind) {
+                            "CAT_SIMULATION" -> "CAT Simulation"
+                            "MOCK_EXAM" -> "Mock Examination"
+                            "PRACTICAL_EXERCISE" -> "Practical Drill"
+                            else -> "Topic Quiz"
+                        }
+                        val assessment = AssessmentEntity(
+                            unitId = unit.id,
+                            title = "${unit.unitCode}: $label ($difficulty)",
+                            assessmentKind = assessmentKind,
+                            durationMinutes = durationMinutes,
+                            totalMarks = totalMarks,
+                            sourceAuthority = AiConfig.SourceAuthority.AI_SUPPLEMENTARY
+                        )
+                        val id = academicRepository.saveAssessmentWithQuestions(assessment, res.value)
+                        val saved = assessment.copy(id = id)
+                        _selectedAssessment.value = saved
+                        onCreated(saved)
                     }
-                    val assessment = AssessmentEntity(
-                        unitId = unit.id,
-                        title = "${unit.unitCode}: $label ($difficulty)",
-                        assessmentKind = assessmentKind,
-                        durationMinutes = durationMinutes,
-                        totalMarks = totalMarks,
-                        sourceAuthority = AiConfig.SourceAuthority.AI_SUPPLEMENTARY
-                    )
-                    val id = academicRepository.saveAssessmentWithQuestions(assessment, res.value)
-                    val saved = assessment.copy(id = id)
-                    _selectedAssessment.value = saved
-                    onCreated(saved)
+                    AiOperationResult.MissingApiKey -> {
+                        _assessmentError.value = "Configure OPENROUTER_API_KEY or GEMINI_API_KEY in Profile > API & Cloud or AI Studio Secrets to generate syllabus-grounded assessments."
+                    }
+                    is AiOperationResult.Error -> {
+                        _assessmentError.value = res.message
+                    }
                 }
-                AiOperationResult.MissingApiKey -> {
-                    _assessmentError.value = "Configure OPENROUTER_API_KEY or GEMINI_API_KEY in Profile > API & Cloud or AI Studio Secrets to generate syllabus-grounded assessments."
-                }
-                is AiOperationResult.Error -> {
-                    _assessmentError.value = res.message
-                }
+            } finally {
+                _isGeneratingAssessment.value = false
             }
-            _isGeneratingAssessment.value = false
         }
     }
 
@@ -802,7 +1190,7 @@ class AcademicViewModel(
                         )
                         feedbackLines.add("Q${q.sequenceOrder}: Expected '${q.markingSchemeOrAnswer}'")
                     }
-                } else if (studentAnswer.isNotBlank() && GeminiClient.hasConfiguredApiKey()) {
+                } else if (studentAnswer.isNotBlank() && AiRouter.hasConfiguredProvider()) {
                     usedAiProvisional = true
                     when (val graded = AcademicAiService.gradeOpenEndedAnswer(q, studentAnswer)) {
                         is AiOperationResult.Success -> {
@@ -945,6 +1333,7 @@ class AcademicViewModel(
                 if (goals.isNotEmpty()) service.upsertStudyGoals(apiKey, bearer, goals = goals)
                 onSuccess()
             } catch (e: Exception) {
+                CrashDiagnostics.record("SYNC", "Supabase sync failed", severity = "WARN", throwable = e)
                 onFailure(e.localizedMessage ?: "Cloud sync failed.")
             }
         }

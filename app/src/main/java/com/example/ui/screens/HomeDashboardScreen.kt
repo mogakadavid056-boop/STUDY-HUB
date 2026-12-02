@@ -21,7 +21,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -30,10 +29,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.Book
+import com.example.data.MediaProgress
+import com.example.data.MediaResource
 import com.example.data.academic.AcademicUnitEntity
 import com.example.data.academic.StudyDocumentEntity
 import com.example.data.academic.StudyGoalEntity
 import com.example.data.config.AcademicUserConfig
+import com.example.data.revision.RevisionTaskKind
+import com.example.data.revision.TodayRevisionTask
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.StudyStreakSummary
@@ -50,9 +53,15 @@ fun HomeDashboardScreen(
     dueCardsCount: Int,
     streakSummary: StudyStreakSummary,
     unbridgedLegacyBooks: List<Book>,
+    todayRevisionPlan: List<TodayRevisionTask> = emptyList(),
+    recentMedia: List<MediaResource> = emptyList(),
+    mediaProgressMap: Map<Int, MediaProgress> = emptyMap(),
+    isImporting: Boolean = false,
     onOpenPeriodSelector: () -> Unit,
     onOpenUnit: (Long) -> Unit,
     onOpenDocument: (Long) -> Unit,
+    onOpenUploadMaterials: () -> Unit = {},
+    onExecuteRevisionTask: (TodayRevisionTask) -> Unit = {},
     onNavigateMyUnits: () -> Unit,
     onNavigateRevision: () -> Unit,
     onNavigateLibrary: () -> Unit,
@@ -86,6 +95,12 @@ fun HomeDashboardScreen(
 
     val avgSemesterProgress = remember(semesterUnits) {
         if (semesterUnits.isEmpty()) 0 else semesterUnits.map { it.progressPercent }.average().toInt()
+    }
+
+    val resumeMedia = remember(recentMedia, mediaProgressMap) {
+        recentMedia
+            .sortedByDescending { mediaProgressMap[it.id]?.lastAccessedAt ?: 0L }
+            .take(2)
     }
 
     LazyColumn(
@@ -216,6 +231,14 @@ fun HomeDashboardScreen(
             ) {
                 item {
                     QuickWorkspaceChip(
+                        icon = Icons.Default.UploadFile,
+                        label = "Upload",
+                        testTag = "quick_upload_materials",
+                        onClick = onOpenUploadMaterials
+                    )
+                }
+                item {
+                    QuickWorkspaceChip(
                         icon = Icons.Default.Style,
                         label = if (dueCardsCount > 0) "Revision ($dueCardsCount due)" else "Revision Hub",
                         testTag = "quick_revision_hub",
@@ -257,7 +280,25 @@ fun HomeDashboardScreen(
             }
         }
 
-        // 4. Non-Destructive Legacy Notebooks Migration Prompt (shown only if unbridged legacy books exist)
+        if (isImporting) {
+            item {
+                AcademicCard(highlightBorder = true) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = "Processing uploaded study materials in background...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Non-Destructive Legacy Notebooks Migration Prompt
         if (unbridgedLegacyBooks.isNotEmpty()) {
             item {
                 AcademicCard(highlightBorder = true) {
@@ -295,7 +336,73 @@ fun HomeDashboardScreen(
             }
         }
 
-        // 5. Registered Units for Current Semester
+        // 5. Intelligent Daily Revision Plan
+        if (todayRevisionPlan.isNotEmpty()) {
+            item {
+                SectionHeaderRow(
+                    title = "Today's Revision Plan",
+                    actionText = "Revision Hub",
+                    onActionClick = onNavigateRevision
+                )
+            }
+            items(todayRevisionPlan.take(4), key = { it.id }) { task ->
+                val icon = when (task.kind) {
+                    RevisionTaskKind.DUE_CARDS -> Icons.Default.Style
+                    RevisionTaskKind.UPCOMING_EXAM -> Icons.Default.Event
+                    RevisionTaskKind.WEAK_TOPIC -> Icons.Default.WarningAmber
+                    RevisionTaskKind.CONTINUE_DOCUMENT -> Icons.Default.Description
+                    RevisionTaskKind.CONTINUE_MEDIA -> Icons.Default.PlayCircle
+                    RevisionTaskKind.UNSTUDIED_TOPIC -> Icons.Default.School
+                }
+                AcademicCard(
+                    onClick = { onExecuteRevisionTask(task) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("revision_task_${task.id}")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = if (task.kind == RevisionTaskKind.WEAK_TOPIC) StatusNeedsHelpRed else MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = task.title,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = task.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        ) {
+                            Text(
+                                text = "${task.estimatedMinutes}m",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Registered Units for Current Semester
         item {
             SectionHeaderRow(
                 title = "Year ${config.activeYearNumber} · Sem ${config.activeSemesterNumber} Units",
@@ -388,8 +495,8 @@ fun HomeDashboardScreen(
             }
         }
 
-        // 6. Recent Documents / Continue Learning
-        if (recentDocuments.isNotEmpty()) {
+        // 7. Recent Documents & Media / Continue Learning
+        if (recentDocuments.isNotEmpty() || resumeMedia.isNotEmpty()) {
             item {
                 SectionHeaderRow(
                     title = "Continue Learning",
@@ -397,7 +504,7 @@ fun HomeDashboardScreen(
                     onActionClick = onNavigateLibrary
                 )
             }
-            items(recentDocuments.take(3), key = { it.id }) { doc ->
+            items(recentDocuments.take(3), key = { "doc_${it.id}" }) { doc ->
                 AcademicCard(
                     onClick = { onOpenDocument(doc.id) },
                     modifier = Modifier.fillMaxWidth()
@@ -433,9 +540,62 @@ fun HomeDashboardScreen(
                     }
                 }
             }
+            items(resumeMedia, key = { "media_${it.id}" }) { res ->
+                val prog = mediaProgressMap[res.id]
+                val pct = prog?.progressPercentage ?: 0
+                val resumeSec = prog?.lastPositionSeconds ?: 0
+                AcademicCard(
+                    onClick = {
+                        val uId = res.unitId
+                        if (uId != null) onOpenUnit(uId) else onNavigateLegacyHub()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "${res.type.uppercase()} LESSON · $pct%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = res.title,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val subtitle = if (resumeSec > 0) {
+                                "Resume from ${formatPlaybackSeconds(resumeSec)}"
+                            } else {
+                                res.description.ifBlank { "Tap to play inside unit workspace" }
+                            }
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Icon(
+                            imageVector = when (res.type) {
+                                "YouTube" -> Icons.Default.SmartDisplay
+                                "Audio" -> Icons.Default.Headset
+                                else -> Icons.Default.PlayCircle
+                            },
+                            contentDescription = "Resume ${res.type}",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
         }
 
-        // 7. Today's Study Tasks & Upcoming CATs / Exams
+        // 8. Today's Study Tasks & Upcoming CATs / Exams
         item {
             SectionHeaderRow(
                 title = "Study Tasks & Exam Schedule",

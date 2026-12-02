@@ -179,4 +179,26 @@ class AcademicRepositoryTest {
         // Legacy book remains intact
         assertNotNull(studyDb.studyDao().getBookByIdSync(legacyBookId))
     }
+
+    @Test
+    fun `findDuplicateDocument detects matching SHA256 within same unit cleanly`() = runBlocking {
+        repository.ensureInitialAcademicStructure()
+        val semesterId = repository.currentSemester.first()!!.id
+        val unitId = repository.saveUnit(
+            AcademicUnitEntity(semesterId = semesterId, unitCode = "AGEG 310", officialTitle = "Hydrology")
+        )
+        val bundle = com.example.data.documents.DocumentImportManager.importTextDocument(
+            unitId = unitId,
+            topicId = null,
+            title = "Water Balance Lecture",
+            rawText = "Precipitation = Runoff + Evapotranspiration + Change in Storage",
+            documentType = "LECTURE_NOTES"
+        )
+        val docId = repository.saveStudyDocument(bundle.document, bundle.pages)
+        assertTrue(docId > 0)
+
+        val duplicate = repository.findDuplicateDocument(unitId, bundle.document.contentHash!!)
+        assertNotNull(duplicate)
+        assertEquals("Water Balance Lecture", duplicate?.title)
+    }
 }
